@@ -29,7 +29,7 @@ jobs:
       version: ${{ steps.set-version.outputs.version }}
     steps:
       - name: Checkout repository with tracked frontend
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           ref: ${{ github.sha }}
 
@@ -83,7 +83,7 @@ jobs:
           - { arch: s390x, goarch: s390x, goarm: '', bootlin: s390x-z13, naive: false }
     steps:
       - name: Checkout backend
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           ref: ${{ github.sha }}
 
