@@ -139,7 +139,7 @@ jobs:
 
       - name: Cache Chromium toolchain
         if: matrix.naive
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             ${{ runner.temp }}/sui-cronet-go/naiveproxy/src/third_party/llvm-build/
