@@ -123,14 +123,24 @@ func (j *JsonService) getData(subId string) (*model.Client, []*model.Inbound, er
 		return nil, nil, err
 	}
 	var inbounds []*model.Inbound
-	err = db.Model(model.Inbound{}).Preload("Tls").Where("id in ? AND enable = ?", clientInbounds, true).Find(&inbounds).Error
+	err = db.Model(model.Inbound{}).Preload("Tls").Where("id in ?", clientInbounds).Find(&inbounds).Error
 	if err != nil {
 		return nil, nil, err
 	}
-	return client, inbounds, nil
+	enabled := inbounds[:0]
+	for _, inbound := range inbounds {
+		on, err := inbound.IsEnabled()
+		if err != nil {
+			return nil, nil, err
+		}
+		if on {
+			enabled = append(enabled, inbound)
+		}
+	}
+	return client, enabled, nil
 }
 
-// applyDefaultHost gives a ws or httpupgrade outbound the Host its link carries.
+// applyDefaultHost isolates transport changes for each advertised address.
 func applyDefaultHost(out map[string]interface{}) {
 	tls, _ := out["tls"].(map[string]interface{})
 	transport, _ := out["transport"].(map[string]interface{})

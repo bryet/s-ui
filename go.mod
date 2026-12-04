@@ -2,6 +2,9 @@ module github.com/alireza0/s-ui
 
 go 1.27.4
 
+// Local L2TP/IPsec implementation with iKuai and multi-call fixes.
+replace github.com/wanan9999/veepin => ./deps/veepin
+
 require (
 	github.com/anytls/sing-anytls v0.0.13
 	github.com/gin-contrib/gzip v1.2.10
@@ -9,9 +12,11 @@ require (
 	github.com/gin-gonic/gin v1.12.0
 	github.com/go-chi/chi/v5 v5.5.0
 	github.com/gofrs/uuid/v5 v5.5.1
+	github.com/miekg/dns v1.1.74
 	github.com/op/go-logging v0.0.0-20160315200505-970db520ece7
 	github.com/refraction-networking/utls v1.8.2
 	github.com/robfig/cron/v3 v3.0.1
+	github.com/sagernet/gvisor v0.0.0-20260727.0-sing-box-mod.1
 	github.com/sagernet/quic-go v0.61.0-sing-box-mod.16
 	github.com/sagernet/sing v0.9.7-0.20261130041537-fdbcdfd4788f
 	github.com/sagernet/sing-box v1.14.7
@@ -22,6 +27,7 @@ require (
 	github.com/sagernet/sing-tun v0.9.7-0.20261130044644-dcdf1d3ba7de
 	github.com/sagernet/sing-vmess v0.2.9-0.20261130040717-f97239c0f17e
 	github.com/shirou/gopsutil/v4 v4.26.11
+	github.com/wanan9999/veepin v0.0.0-20261005034428-70e1d01ad0d4
 	golang.org/x/crypto v0.59.0
 	golang.org/x/net v0.63.0
 	golang.zx2c4.com/wireguard/wgctrl v0.0.0-20241231184526-a9ab2273dd10
@@ -115,7 +121,6 @@ require (
 	github.com/mdlayher/socket v0.6.1 // indirect
 	github.com/metacubex/utls v1.9.0-alpha.1 // indirect
 	github.com/mholt/acmez/v3 v3.1.7 // indirect
-	github.com/miekg/dns v1.1.74 // indirect
 	github.com/mitchellh/go-ps v1.0.0 // indirect
 	github.com/modern-go/concurrent v0.0.0-20180306012644-bacd9c7ef1dd // indirect
 	github.com/modern-go/reflect2 v1.0.2 // indirect
@@ -166,7 +171,6 @@ require (
 	github.com/sagernet/cronet-go/lib/windows_arm64 v0.0.0-20261126082848-2767273ce7ab // indirect
 	github.com/sagernet/fswatch v0.1.2 // indirect
 	github.com/sagernet/gliderssh v0.3.4-0.20261023092853-e0cad6d28647 // indirect
-	github.com/sagernet/gvisor v0.0.0-20260727.0-sing-box-mod.1 // indirect
 	github.com/sagernet/netlink v0.0.0-20261125120807-b006b90aa077 // indirect
 	github.com/sagernet/nftables v0.3.0-mod.4.0.20261114074246-0b310c3e010b // indirect
 	github.com/sagernet/sing-cloudflared v0.1.4-0.20261130041832-2a193a6e353e // indirect

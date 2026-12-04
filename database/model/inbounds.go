@@ -2,6 +2,7 @@ package model
 
 import (
 	"encoding/json"
+	"fmt"
 )
 
 type Inbound struct {
@@ -37,8 +38,12 @@ func (i *Inbound) UnmarshalJSON(data []byte) error {
 	delete(raw, "tag")
 	// Absent means enabled, so callers that predate the switch keep working
 	i.Enable = true
-	if val, exists := raw["enable"].(bool); exists {
-		i.Enable = val
+	if value, exists := raw["enable"]; exists && value != nil {
+		enabled, valid := value.(bool)
+		if !valid {
+			return fmt.Errorf("inbound %q enable must be boolean", i.Tag)
+		}
+		i.Enable = enabled
 	}
 	delete(raw, "enable")
 
@@ -63,6 +68,14 @@ func (i *Inbound) UnmarshalJSON(data []byte) error {
 	return err
 }
 
+// Enable is panel metadata. The upstream column is the single source of truth.
+func (i Inbound) IsEnabled() (bool, error) { return i.Enable, nil }
+
+func (i *Inbound) SetEnabled(enabled bool) error {
+	i.Enable = enabled
+	return nil
+}
+
 // MarshalJSON customizes marshalling
 func (i Inbound) MarshalJSON() ([]byte, error) {
 	// Combine fixed fields and dynamic fields into one map
@@ -84,6 +97,7 @@ func (i Inbound) MarshalJSON() ([]byte, error) {
 		}
 	}
 
+	delete(combined, "enable")
 	return json.Marshal(combined)
 }
 
@@ -107,5 +121,6 @@ func (i Inbound) MarshalFull() (*map[string]interface{}, error) {
 			combined[k] = v
 		}
 	}
+	combined["enable"] = i.Enable
 	return &combined, nil
 }

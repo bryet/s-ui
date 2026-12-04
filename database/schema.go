@@ -22,7 +22,7 @@ func schema() []table {
 	return []table{
 		{"settings", &model.Setting{}, copyRows[model.Setting]},
 		{"tls", &model.Tls{}, copyRows[model.Tls]},
-		{"inbounds", &model.Inbound{}, copyRows[model.Inbound]},
+		{"inbounds", &model.Inbound{}, copyInboundRows},
 		{"outbounds", &model.Outbound{}, copyRows[model.Outbound]},
 		{"services", &model.Service{}, copyRows[model.Service]},
 		{"endpoints", &model.Endpoint{}, copyRows[model.Endpoint]},
@@ -53,4 +53,31 @@ func copyRows[T any](src, dst *gorm.DB) error {
 		return nil
 	}
 	return dst.Save(rows).Error
+}
+
+// copyInboundRows converts legacy metadata in memory, without changing the
+// source database while a backup is being downloaded.
+func copyInboundRows(src, dst *gorm.DB) error {
+	hasEnable := src.Migrator().HasColumn(&model.Inbound{}, "Enable")
+	var rows []model.Inbound
+	if err := src.Model(&model.Inbound{}).Scan(&rows).Error; err != nil {
+		return err
+	}
+	return dst.Transaction(func(tx *gorm.DB) error {
+		for _, row := range rows {
+			if _, err := stripLegacyInboundEnable(&row, !hasEnable); err != nil {
+				return err
+			}
+			enabled := row.Enable
+			if err := tx.Save(&row).Error; err != nil {
+				return err
+			}
+			if !enabled {
+				if err := tx.Model(&row).Update("enable", false).Error; err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	})
 }

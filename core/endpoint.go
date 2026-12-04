@@ -1,6 +1,11 @@
 package core
 
 import (
+	"errors"
+	"net"
+	"os"
+	"slices"
+
 	"github.com/alireza0/s-ui/logger"
 
 	"github.com/sagernet/sing-box/adapter"
@@ -22,13 +27,23 @@ func (c *Core) AddInbound(config []byte) error {
 		return err
 	}
 
-	return box.inbound.Create(
-		box.scope.Context(),
-		box.router,
+	ctx, err := box.accessContext()
+	if err != nil {
+		return err
+	}
+	err = box.inbound.Create(
+		ctx,
+		box.policy,
 		box.logFactory.NewLogger("inbound/"+inbound_config.Type+"["+inbound_config.Tag+"]"),
 		inbound_config.Tag,
 		inbound_config.Type,
 		inbound_config.Options)
+	if err == nil {
+		box.policy.mu.Lock()
+		box.applied.Inbounds = append(slices.Clone(box.applied.Inbounds), inbound_config)
+		box.policy.mu.Unlock()
+	}
+	return err
 }
 
 func (c *Core) RemoveInbound(tag string) error {
@@ -37,7 +52,18 @@ func (c *Core) RemoveInbound(tag string) error {
 		return err
 	}
 	logger.Info("remove inbound: ", tag)
-	return box.inbound.Remove(tag)
+	err = box.inbound.Remove(tag)
+	if err == nil || errors.Is(err, os.ErrInvalid) {
+		box.policy.mu.Lock()
+		box.applied.Inbounds = slices.DeleteFunc(slices.Clone(box.applied.Inbounds), func(inbound option.Inbound) bool { return inbound.Tag == tag })
+		box.policy.mu.Unlock()
+	}
+	// Listener shutdown alone does not close already routed connections.
+	// A missing listener can still have sessions left from an earlier edit.
+	if box.sessionTracker != nil {
+		box.sessionTracker.CloseByInbound(tag)
+	}
+	return err
 }
 
 func (c *Core) AddOutbound(config []byte) error {
@@ -50,17 +76,28 @@ func (c *Core) AddOutbound(config []byte) error {
 		return err
 	}
 
-	outboundCtx := adapter.WithContext(box.scope.Context(), &adapter.InboundContext{
+	generation := box.policy.acquire()
+	if generation == nil {
+		return net.ErrClosed
+	}
+	defer generation.release()
+	outboundCtx := adapter.WithContext(generation.runtime.ctx, &adapter.InboundContext{
 		Outbound: outbound_config.Tag,
 	})
 
-	return box.outbound.Create(
+	err = generation.runtime.outbound.Create(
 		outboundCtx,
-		box.router,
+		generation.runtime.router,
 		box.logFactory.NewLogger("outbound/"+outbound_config.Type+"["+outbound_config.Tag+"]"),
 		outbound_config.Tag,
 		outbound_config.Type,
 		outbound_config.Options)
+	if err == nil {
+		box.policy.mu.Lock()
+		box.applied.Outbounds = append(slices.Clone(box.applied.Outbounds), outbound_config)
+		box.policy.mu.Unlock()
+	}
+	return err
 }
 
 func (c *Core) RemoveOutbound(tag string) error {
@@ -69,7 +106,18 @@ func (c *Core) RemoveOutbound(tag string) error {
 		return err
 	}
 	logger.Info("remove outbound: ", tag)
-	return box.outbound.Remove(tag)
+	generation := box.policy.acquire()
+	if generation == nil {
+		return net.ErrClosed
+	}
+	defer generation.release()
+	err = generation.runtime.outbound.Remove(tag)
+	if err == nil {
+		box.policy.mu.Lock()
+		box.applied.Outbounds = slices.DeleteFunc(slices.Clone(box.applied.Outbounds), func(outbound option.Outbound) bool { return outbound.Tag == tag })
+		box.policy.mu.Unlock()
+	}
+	return err
 }
 
 func (c *Core) AddEndpoint(config []byte) error {
@@ -82,9 +130,13 @@ func (c *Core) AddEndpoint(config []byte) error {
 		return err
 	}
 
+	ctx, err := box.accessContext()
+	if err != nil {
+		return err
+	}
 	return box.endpoint.Create(
-		box.scope.Context(),
-		box.router,
+		ctx,
+		box.policy,
 		box.logFactory.NewLogger("endpoint/"+endpoint_config.Type+"["+endpoint_config.Tag+"]"),
 		endpoint_config.Tag,
 		endpoint_config.Type,
@@ -110,8 +162,12 @@ func (c *Core) AddService(config []byte) error {
 		return err
 	}
 
+	ctx, err := box.accessContext()
+	if err != nil {
+		return err
+	}
 	return box.service.Create(
-		box.scope.Context(),
+		ctx,
 		box.logFactory.NewLogger("service/"+srv_config.Type+"["+srv_config.Tag+"]"),
 		srv_config.Tag,
 		srv_config.Type,

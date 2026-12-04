@@ -21,6 +21,12 @@ func jsonBlobTestDB(t *testing.T) *gorm.DB {
 	if err != nil {
 		t.Fatalf("open db: %v", err)
 	}
+	sqlDB, err := db.DB()
+	if err != nil {
+		t.Fatal(err)
+	}
+	sqlDB.SetMaxOpenConns(1)
+	t.Cleanup(func() { _ = sqlDB.Close() })
 	if err := db.AutoMigrate(&model.Client{}); err != nil {
 		t.Fatalf("migrate: %v", err)
 	}
@@ -83,5 +89,24 @@ func TestEnabledClientNamesReadsJSONBLookalikeInbounds(t *testing.T) {
 	}
 	if _, ok := names["bob"]; !ok {
 		t.Fatalf("expected bob, got %v", names)
+	}
+}
+
+func TestAddUsersReadsTextAndBlobIncludingL2TP(t *testing.T) {
+	for _, storage := range []string{"TEXT", "BLOB"} {
+		t.Run(storage, func(t *testing.T) {
+			db := jsonBlobTestDB(t)
+			config := `{"l2tp":{"name":"alice","password":"test-password"}}`
+			if err := db.Exec("UPDATE clients SET inbounds = CAST(? AS "+storage+"), config = CAST(? AS "+storage+") WHERE name = ?", "[1, 2]", config, "alice").Error; err != nil {
+				t.Fatal(err)
+			}
+			out, err := (&InboundService{}).addUsers(db, []byte(`{"type":"l2tp"}`), 2, "l2tp")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(string(out), "alice") || !strings.Contains(string(out), "test-password") || strings.Contains(string(out), "bob") {
+				t.Fatalf("incorrect L2TP selection from %s: %s", storage, out)
+			}
+		})
 	}
 }

@@ -38,6 +38,10 @@ import (
 var _ adapter.SimpleLifecycle = (*Box)(nil)
 
 type Box struct {
+	ctx                 context.Context
+	policy              *policyRouter
+	applied             option.Options
+	networkScope        *adapter.Scope
 	createdAt           time.Time
 	debugOptions        option.DebugOptions
 	logFactory          log.Factory
@@ -48,7 +52,7 @@ type Box struct {
 	outbound            *manager.OutboundManager
 	service             *manager.ServiceManager
 	certificateProvider *boxCertificate.Manager
-	dnsTransport        *dns.TransportManager
+	dnsTransport        *manager.DNSTransportManager
 	dnsRouter           *dns.Router
 	connection          *route.ConnectionManager
 	router              *route.Router
@@ -206,7 +210,7 @@ func NewBox(options Options) (*Box, error) {
 	endpointManager := manager.NewEndpointManager(logFactory.NewLogger("endpoint"), endpointRegistry)
 	inboundManager := manager.NewInboundManager(logFactory.NewLogger("inbound"), inboundRegistry, endpointManager)
 	outboundManager := manager.NewOutboundManager(logFactory.NewLogger("outbound"), outboundRegistry, endpointManager, routeOptions.Final)
-	dnsTransportManager := dns.NewTransportManager(dnsTransportRegistry, outboundManager, dnsOptions.Final)
+	dnsTransportManager := manager.NewDNSTransportManager(logFactory.NewLogger("dns/transport"), dnsTransportRegistry, outboundManager, dnsOptions.Final)
 	serviceManager := manager.NewServiceManager(logFactory.NewLogger("service"), serviceRegistry)
 	certificateProviderManager := boxCertificate.NewManager(certificateProviderRegistry)
 	service.MustRegister[adapter.EndpointManager](ctx, endpointManager)
@@ -219,20 +223,32 @@ func NewBox(options Options) (*Box, error) {
 	if err != nil {
 		return nil, E.Cause(err, "initialize DNS router")
 	}
-	service.MustRegister[adapter.DNSRouter](ctx, dnsRouter)
+	initialPolicy := &policyRuntime{ctx: ctx, dns: dnsRouter, transports: dnsTransportManager, outbound: outboundManager, logger: logFactory.Logger(), scope: adapter.NewScope(ctx, logFactory.Logger())}
+	initialPolicy.generation = &policyGeneration{runtime: initialPolicy}
+	initialDNS := &policyDNS{DNSRouter: dnsRouter, generation: initialPolicy.generation}
+	service.MustRegister[adapter.DNSRouter](ctx, initialDNS)
 	service.MustRegister[adapter.DNSRuleSetUpdateValidator](ctx, dnsRouter)
+	connectionManager := route.NewConnectionManager(ctx, logFactory.NewLogger("connection"))
+	service.MustRegister[adapter.ConnectionManager](ctx, connectionManager)
 	networkManager, err := route.NewNetworkManager(ctx, logFactory.NewLogger("network"), routeOptions, dnsOptions)
 	if err != nil {
 		return nil, E.Cause(err, "initialize network manager")
 	}
 	service.MustRegister[adapter.NetworkManager](ctx, networkManager)
-	connectionManager := route.NewConnectionManager(ctx, logFactory.NewLogger("connection"))
-	service.MustRegister[adapter.ConnectionManager](ctx, connectionManager)
 	// Must register after ConnectionManager: the Apple HTTP engine's proxy bridge reads it from the context when Manager.Start resolves the default client.
 	httpClientManager := httpclient.NewManager(ctx, logFactory.NewLogger("httpclient"), options.HTTPClients, routeOptions.DefaultHTTPClient)
 	service.MustRegister[adapter.HTTPClientManager](ctx, httpClientManager)
 	httpClientService := adapter.LifecycleService(httpClientManager)
 	router := route.NewRouter(ctx, logFactory, routeOptions, dnsOptions)
+	initialPolicy.router = router
+	initialPolicy.network = networkManager
+	initialPolicy.connection = connectionManager
+	initialPolicy.http = httpClientService
+	dispatcher := &policyRouter{Router: router, current: initialPolicy.generation, all: []*policyGeneration{initialPolicy.generation}}
+	initialDNS.policy = dispatcher
+	accessCtx := service.ExtendContext(ctx)
+	service.MustRegister[adapter.Router](accessCtx, dispatcher)
+	service.MustRegister[adapter.DNSRouter](accessCtx, &accessDNS{DNSRouter: dnsRouter, policy: dispatcher})
 	service.MustRegister[adapter.Router](ctx, router)
 	err = router.Initialize(routeOptions.Rules, routeOptions.RuleSet)
 	if err != nil {
@@ -252,7 +268,7 @@ func NewBox(options Options) (*Box, error) {
 		internalServices = append(internalServices, clashMode)
 	}
 	referenceManager := route.NewReferenceManager(ctx, logFactory.NewLogger("reference"), options.Options)
-	internalServices = append(internalServices, referenceManager)
+	initialPolicy.reference = referenceManager
 	ntpOptions := common.PtrValueOrDefault(options.NTP)
 	var timeService *tls.TimeServiceWrapper
 	if ntpOptions.Enabled {
@@ -311,8 +327,8 @@ func NewBox(options Options) (*Box, error) {
 			tag = F.ToString(i)
 		}
 		err = inboundManager.Create(
-			ctx,
-			router,
+			accessCtx,
+			dispatcher,
 			logFactory.NewLogger(F.ToString("inbound/", inboundOptions.Type, "[", tag, "]")),
 			tag,
 			inboundOptions.Type,
@@ -477,6 +493,10 @@ func NewBox(options Options) (*Box, error) {
 	router.AppendTracker(sessionTracker)
 
 	return &Box{
+		ctx:                 ctx,
+		policy:              dispatcher,
+		applied:             options.Options,
+		networkScope:        adapter.NewScope(ctx, logFactory.Logger()),
 		network:             networkManager,
 		endpoint:            endpointManager,
 		inbound:             inboundManager,
@@ -527,7 +547,16 @@ type boxComponent struct {
 
 func (s *Box) startComponents(stage adapter.StartStage, components ...boxComponent) error {
 	for _, component := range components {
-		err := s.scope.Start(component.name, component.lifecycle, stage)
+		scope := s.scope
+		switch component.lifecycle {
+		case s.network:
+			// Access listeners retain the initial NetworkManager. It outlives
+			// every policy and closes only when the whole box is stopped.
+			scope = s.networkScope
+		case s.outbound, s.dnsTransport, s.dnsRouter, s.connection, s.router, s.httpClientService, s.referenceManager:
+			scope = s.policy.current.runtime.scope
+		}
+		err := scope.Start(component.name, component.lifecycle, stage)
 		if err != nil {
 			return err
 		}
@@ -562,18 +591,23 @@ func (s *Box) preStart() error {
 	if debugHTTPServer != nil {
 		s.scope.Add(debugHTTPServer.Close)
 	}
+	// Scope callbacks close in reverse order: access first, policies next,
+	// internal dependencies and the long-lived network last.
+	s.scope.Add(s.networkScope.Close)
 	err = s.startInternalServices(adapter.StartStateInitialize) // cache-file clash-api v2ray-api
 	if err != nil {
 		return err
 	}
+	s.scope.Add(s.policy.shutdown)
 	err = s.startComponents(adapter.StartStateInitialize,
-		boxComponent{s.httpClientService.Name(), s.httpClientService},
 		boxComponent{"network", s.network},
 		boxComponent{"dns-transport", s.dnsTransport},
 		boxComponent{"dns-router", s.dnsRouter},
 		boxComponent{"connection", s.connection},
-		boxComponent{"router", s.router},
 		boxComponent{"outbound", s.outbound},
+		boxComponent{s.httpClientService.Name(), s.httpClientService},
+		boxComponent{"router", s.router},
+		boxComponent{s.referenceManager.Name(), s.referenceManager},
 		boxComponent{"endpoint", s.endpoint},
 		boxComponent{"certificate-provider", s.certificateProvider},
 		boxComponent{"inbound", s.inbound},
@@ -589,6 +623,7 @@ func (s *Box) preStart() error {
 		boxComponent{"connection", s.connection},
 		boxComponent{s.httpClientService.Name(), s.httpClientService},
 		boxComponent{"router", s.router},
+		boxComponent{s.referenceManager.Name(), s.referenceManager},
 		boxComponent{"dns-router", s.dnsRouter},
 	)
 	if err != nil {
@@ -631,6 +666,7 @@ func (s *Box) start() error {
 		boxComponent{"dns-router", s.dnsRouter},
 		boxComponent{"connection", s.connection},
 		boxComponent{"router", s.router},
+		boxComponent{s.referenceManager.Name(), s.referenceManager},
 		boxComponent{"endpoint", s.endpoint},
 		boxComponent{"certificate-provider", s.certificateProvider},
 		boxComponent{"inbound", s.inbound},
@@ -649,6 +685,7 @@ func (s *Box) start() error {
 		boxComponent{"dns-router", s.dnsRouter},
 		boxComponent{"connection", s.connection},
 		boxComponent{"router", s.router},
+		boxComponent{s.referenceManager.Name(), s.referenceManager},
 		boxComponent{"outbound", s.outbound},
 		boxComponent{"endpoint", s.endpoint},
 		boxComponent{"certificate-provider", s.certificateProvider},
@@ -674,7 +711,7 @@ func (s *Box) Network() adapter.NetworkManager {
 }
 
 func (s *Box) Router() adapter.Router {
-	return s.router
+	return s.policy
 }
 
 func (s *Box) Inbound() adapter.InboundManager {
@@ -682,7 +719,12 @@ func (s *Box) Inbound() adapter.InboundManager {
 }
 
 func (s *Box) Outbound() adapter.OutboundManager {
-	return s.outbound
+	s.policy.mu.Lock()
+	defer s.policy.mu.Unlock()
+	if s.policy.stopped || s.policy.current == nil {
+		return nil
+	}
+	return s.policy.current.runtime.outbound
 }
 
 func (s *Box) Endpoint() adapter.EndpointManager {
@@ -694,7 +736,12 @@ func (s *Box) CreatedAt() time.Time {
 }
 
 func (s *Box) CloseIdleConnections() {
-	s.referenceManager.CloseIdleConnections()
+	generation := s.policy.acquire()
+	if generation == nil {
+		return
+	}
+	defer generation.release()
+	generation.runtime.reference.CloseIdleConnections()
 }
 
 func (s *Box) LogFactory() log.Factory {

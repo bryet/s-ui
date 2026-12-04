@@ -2,7 +2,6 @@ package service
 
 import (
 	"encoding/json"
-	"os"
 
 	"github.com/alireza0/s-ui/database"
 	"github.com/alireza0/s-ui/database/model"
@@ -82,23 +81,6 @@ func (s *OutboundService) Save(tx *gorm.DB, act string, data json.RawMessage) er
 			}
 		}
 
-		if corePtr.IsRunning() {
-			configData, err := outbound.MarshalJSON()
-			if err != nil {
-				return err
-			}
-			if act == "edit" {
-				err = corePtr.RemoveOutbound(oldTag)
-				if err != nil && err != os.ErrInvalid {
-					return err
-				}
-			}
-			err = corePtr.AddOutbound(configData)
-			if err != nil {
-				return err
-			}
-		}
-
 		err = tx.Save(&outbound).Error
 		if err != nil {
 			return err
@@ -109,15 +91,8 @@ func (s *OutboundService) Save(tx *gorm.DB, act string, data json.RawMessage) er
 		if err != nil {
 			return err
 		}
-		err = checkRouteReferences(tx, "outbound", tag)
-		if err != nil {
+		if err = checkRouteReferences(tx, "outbound", tag); err != nil {
 			return err
-		}
-		if corePtr.IsRunning() {
-			err = corePtr.RemoveOutbound(tag)
-			if err != nil && err != os.ErrInvalid {
-				return err
-			}
 		}
 		err = tx.Where("tag = ?", tag).Delete(model.Outbound{}).Error
 		if err != nil {

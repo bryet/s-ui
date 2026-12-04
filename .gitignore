@@ -10,7 +10,12 @@ main
 tmp
 .sync*
 *.tar.gz
-frontend/
+.git
+frontend/.git
+frontend/.github
+s-ui.sh
+s-ui.service
+install.sh
 
 # local env files
 .env.local

@@ -4,7 +4,6 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
-	"slices"
 	"strings"
 	"time"
 
@@ -35,7 +34,7 @@ func (s *SubService) getSubs(subId string, transform func([]string) []string) (*
 		clientInfo = s.getClientInfo(client)
 	}
 
-	links, err := dropDisabledLinks(client.Links)
+	links, err := dropDisabledLinks(client)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -57,19 +56,34 @@ func (s *SubService) getSubs(subId string, transform func([]string) []string) (*
 
 // dropDisabledLinks removes the local links of disabled inbounds. They stay
 // stored on the client so that enabling the inbound again brings them back.
-func dropDisabledLinks(raw json.RawMessage) (json.RawMessage, error) {
-	var disabled []string
-	err := database.GetDB().Model(model.Inbound{}).Where("enable = ?", false).Pluck("tag", &disabled).Error
-	if err != nil || len(disabled) == 0 {
-		return raw, err
+func dropDisabledLinks(client *model.Client) (json.RawMessage, error) {
+	var ids []uint
+	if err := json.Unmarshal(client.Inbounds, &ids); len(client.Inbounds) > 0 && err != nil {
+		return nil, err
+	}
+	var inbounds []model.Inbound
+	if len(ids) > 0 {
+		if err := database.GetDB().Where("id in ?", ids).Find(&inbounds).Error; err != nil {
+			return nil, err
+		}
+	}
+	disabled := make(map[string]bool)
+	for _, inbound := range inbounds {
+		enabled, err := inbound.IsEnabled()
+		if err != nil {
+			return nil, err
+		}
+		if !enabled {
+			disabled[inbound.Tag] = true
+		}
 	}
 	var links []Link
-	if json.Unmarshal(raw, &links) != nil {
-		return raw, nil
+	if err := json.Unmarshal(client.Links, &links); len(client.Links) > 0 && err != nil {
+		return nil, err
 	}
 	kept := links[:0]
 	for _, link := range links {
-		if link.Type != "local" || !slices.Contains(disabled, link.Remark) {
+		if link.Type != "local" || !disabled[link.Remark] {
 			kept = append(kept, link)
 		}
 	}

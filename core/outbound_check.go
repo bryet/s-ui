@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"net"
 	"time"
 
 	urltest "github.com/sagernet/sing-box/common/urltest"
@@ -27,13 +28,19 @@ func (c *Core) CheckOutbound(tag string, link string) (result CheckOutboundResul
 		return result
 	}
 
-	ob, ok := box.outbound.Outbound(tag)
+	generation := box.policy.acquire()
+	if generation == nil {
+		result.Error = net.ErrClosed.Error()
+		return result
+	}
+	defer generation.release()
+	ob, ok := generation.runtime.outbound.Outbound(tag)
 	if !ok {
 		result.Error = "outbound not found"
 		return result
 	}
 
-	ctx, cancel := context.WithTimeout(box.scope.Context(), checkTimeout)
+	ctx, cancel := context.WithTimeout(generation.runtime.scope.Context(), checkTimeout)
 	defer cancel()
 
 	delay, err := urltest.URLTest(ctx, link, ob)

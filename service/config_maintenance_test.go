@@ -51,12 +51,20 @@ func TestRestartCoreRefusedInMaintenance(t *testing.T) {
 	}
 }
 
-// A base config change restarts the core with the new config. In maintenance
-// the config is still saved; it just does not take effect yet.
-func TestRestartCoreWithConfigStopsAtMaintenance(t *testing.T) {
-	s := maintenanceService(t, true)
-	if err := s.restartCoreWithConfig([]byte(`{"log":{"level":"info"}}`)); err != nil {
-		t.Fatalf("restartCoreWithConfig: %v", err)
+// Saving a policy in maintenance validates and persists it without starting
+// the core. The next explicit start will use the stored configuration.
+func TestPolicySaveInMaintenanceKeepsCoreStopped(t *testing.T) {
+	s := lifecycleService(t)
+	if err := s.SettingService.SetMaintenance(true); err != nil {
+		t.Fatal(err)
+	}
+	const config = `{"log":{"level":"info"}}`
+	if _, err := s.Save("config", "edit", []byte(config), "", "test", ""); err != nil {
+		t.Fatal(err)
+	}
+	stored, err := s.SettingService.GetConfig()
+	if err != nil || stored != config || corePtr.GetInstance() != nil {
+		t.Fatalf("maintenance save: %q %v", stored, err)
 	}
 }
 

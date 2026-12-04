@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"fmt"
 	"sync"
 
 	"github.com/alireza0/s-ui/util/common"
@@ -41,6 +42,11 @@ func (c *Core) GetCtx() context.Context {
 	return c.ctx
 }
 
+func (c *Core) ValidateConfig(raw []byte) error {
+	var options option.Options
+	return options.UnmarshalJSONContext(c.ctx, raw)
+}
+
 func (c *Core) GetInstance() *Box {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
@@ -50,7 +56,28 @@ func (c *Core) GetInstance() *Box {
 func (c *Core) IsRunning() bool {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	return c.isRunning
+	return c.isRunning && c.healthErrorLocked() == nil
+}
+
+// HealthError includes inbound workers that can stop after a successful start.
+func (c *Core) HealthError() error {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.healthErrorLocked()
+}
+
+func (c *Core) healthErrorLocked() error {
+	if c.instance == nil {
+		return nil
+	}
+	for _, inbound := range c.instance.Inbound().Inbounds() {
+		if checker, ok := inbound.(interface{ HealthError() error }); ok {
+			if err := checker.HealthError(); err != nil {
+				return fmt.Errorf("inbound %s: %w", inbound.Tag(), err)
+			}
+		}
+	}
+	return nil
 }
 
 // running returns the live box, or an error when the core is stopped. One

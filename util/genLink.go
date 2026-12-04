@@ -130,6 +130,11 @@ func prepareTls(t *model.Tls) map[string]interface{} {
 		oTls["pinSHA256"] = CertSha256Hex(CertPEMFromTLS(iTls))
 	}
 
+	if clientEch, ok := oTls["ech"].(map[string]interface{}); ok {
+		serverEch, _ := iTls["ech"].(map[string]interface{})
+		clientEch["enabled"] = boolOr(serverEch["enabled"])
+	}
+
 	for k, v := range iTls {
 		switch k {
 		case "enabled", "server_name", "alpn":
@@ -145,13 +150,6 @@ func prepareTls(t *model.Tls) map[string]interface{} {
 				clientReality["short_id"] = shortIDs[common.RandomInt(len(shortIDs))]
 			}
 			oTls["reality"] = clientReality
-		case "ech":
-			// The client half has no enabled flag of its own
-			if ech, ok := v.(map[string]interface{}); ok && boolOr(ech["enabled"]) {
-				if clientEch, ok := oTls["ech"].(map[string]interface{}); ok {
-					clientEch["enabled"] = true
-				}
-			}
 		}
 	}
 	return oTls
@@ -403,6 +401,13 @@ func hysteria2Link(
 			}
 			if obfsPassword, ok := obfs["password"].(string); ok {
 				params = append(params, LinkParam{"obfs-password", obfsPassword})
+			}
+			if obfs["type"] == "gecko" {
+				for _, key := range []string{"min_packet_size", "max_packet_size"} {
+					if size, ok := obfs[key].(float64); ok && size > 0 {
+						params = append(params, LinkParam{"obfs-" + strings.ReplaceAll(key, "_", "-"), fmt.Sprintf("%.0f", size)})
+					}
+				}
 			}
 		}
 		if tfo, ok := inbound["tcp_fast_open"].(bool); ok && tfo {
@@ -839,11 +844,20 @@ func SetTransportHost(transport map[string]interface{}, host string) map[string]
 // ECHConfigBase64 returns the ECHConfigList a client config stores as PEM
 // lines, as the bare base64 that share links and Clash carry.
 func ECHConfigBase64(config interface{}) string {
-	lines, _ := config.([]interface{})
+	var lines []string
+	switch value := config.(type) {
+	case []string:
+		lines = value
+	case []interface{}:
+		for _, line := range value {
+			if text, ok := line.(string); ok {
+				lines = append(lines, text)
+			}
+		}
+	}
 	var b strings.Builder
 	for _, line := range lines {
-		s, _ := line.(string)
-		s = strings.TrimSpace(s)
+		s := strings.TrimSpace(line)
 		if strings.HasPrefix(s, "-----") {
 			continue
 		}

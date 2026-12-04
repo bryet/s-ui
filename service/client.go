@@ -244,7 +244,8 @@ func (s *ClientService) preserveServerOwnedFields(tx *gorm.DB, client *model.Cli
 	client.CreatedAt = existing.CreatedAt
 	client.OnlineAt = existing.OnlineAt
 
-	if client.Up == 0 && client.Down == 0 {
+	if client.ResetUsage {
+		client.Up, client.Down = 0, 0
 		client.TotalUp = existing.TotalUp + existing.Up
 		client.TotalDown = existing.TotalDown + existing.Down
 		return
@@ -482,26 +483,23 @@ func (s *ClientService) UpdateLinksByInboundChange(tx *gorm.DB, inbounds *[]mode
 }
 
 func (s *ClientService) DepleteClients() ([]uint, error) {
+	var ids []uint
+	err := database.GetDB().Transaction(func(tx *gorm.DB) error {
+		var err error
+		ids, err = s.depleteClientsAt(tx, time.Now().Unix())
+		return err
+	})
+	if err == nil {
+		LastUpdate.Store(time.Now().Unix())
+	}
+	return ids, err
+}
+
+func (s *ClientService) depleteClientsAt(tx *gorm.DB, dt int64) ([]uint, error) {
 	var err error
 	var clients []model.Client
 	var changes []model.Changes
-	var users []string
 	var inboundIds []uint
-
-	dt := time.Now().Unix()
-	db := database.GetDB()
-
-	tx := db.Begin()
-	defer func() {
-		if err == nil {
-			tx.Commit()
-			if err1 := db.Exec("PRAGMA wal_checkpoint(FULL)").Error; err1 != nil {
-				logger.Error("Error checkpointing WAL: ", err1.Error())
-			}
-		} else {
-			tx.Rollback()
-		}
-	}()
 
 	// Reset clients
 	inboundIds, err = s.ResetClients(tx, dt)
@@ -517,7 +515,6 @@ func (s *ClientService) DepleteClients() ([]uint, error) {
 
 	for _, client := range clients {
 		logger.Debug("Client ", client.Name, " is going to be disabled")
-		users = append(users, client.Name)
 		var userInbounds []uint
 		json.Unmarshal(client.Inbounds, &userInbounds)
 		// Find changed inbounds
@@ -541,7 +538,6 @@ func (s *ClientService) DepleteClients() ([]uint, error) {
 		if err != nil {
 			return nil, err
 		}
-		LastUpdate = dt
 	}
 
 	return inboundIds, nil
@@ -633,62 +629,51 @@ func (s *ClientService) ResetClients(tx *gorm.DB, dt int64) ([]uint, error) {
 		if err != nil {
 			return nil, err
 		}
-		LastUpdate = dt
 	}
 	return inboundIds, nil
 }
 
 // ResetAllClientsTraffic zeroes up/down for every client (accumulating into the
 // total counters) and re-enables all of them, in a single bulk update. Used by
-// the global periodic traffic reset. Returns the inbounds of the clients it
-// re-enabled, whose users the caller updates in the running core.
-func (s *ClientService) ResetAllClientsTraffic() ([]uint, error) {
-	db := database.GetDB()
-	dt := time.Now().Unix()
-	var inboundIds []uint
+// the global periodic traffic reset. Runtime callers use ConfigService.ResetTraffic
+// to coordinate authentication changes with this transaction.
+func (s *ClientService) ResetAllClientsTraffic() error {
+	err := database.GetDB().Transaction(func(tx *gorm.DB) error { return s.resetAllClientsTrafficAt(tx) })
+	if err == nil {
+		LastUpdate.Store(time.Now().Unix())
+	}
+	return err
+}
 
-	err := db.Transaction(func(tx *gorm.DB) error {
-		var disabled []model.Client
-		if err := tx.Model(model.Client{}).Select("inbounds").Where("enable = false").Find(&disabled).Error; err != nil {
+func (s *ClientService) resetAllClientsTrafficAt(db *gorm.DB) error {
+	dt := time.Now().Unix()
+
+	result := db.Model(model.Client{}).
+		Where("(up + down) > 0 OR enable = false").
+		UpdateColumns(map[string]interface{}{
+			"total_up":   gorm.Expr("total_up + up"),
+			"total_down": gorm.Expr("total_down + down"),
+			"up":         0,
+			"down":       0,
+			"enable":     true,
+		})
+	if result.Error != nil {
+		return result.Error
+	}
+
+	if result.RowsAffected > 0 {
+		if err := db.Create(&model.Changes{
+			DateTime: dt,
+			Actor:    "ResetTrafficJob",
+			Key:      "clients",
+			Action:   "reset",
+			Obj:      json.RawMessage("\"all\""),
+		}).Error; err != nil {
 			return err
 		}
-		for _, client := range disabled {
-			var userInbounds []uint
-			json.Unmarshal(client.Inbounds, &userInbounds)
-			inboundIds = common.UnionUintArray(inboundIds, userInbounds)
-		}
-
-		result := tx.Model(model.Client{}).
-			Where("(up + down) > 0 OR enable = false").
-			UpdateColumns(map[string]interface{}{
-				"total_up":   gorm.Expr("total_up + up"),
-				"total_down": gorm.Expr("total_down + down"),
-				"up":         0,
-				"down":       0,
-				"enable":     true,
-			})
-		if result.Error != nil {
-			return result.Error
-		}
-
-		if result.RowsAffected > 0 {
-			if err := tx.Create(&model.Changes{
-				DateTime: dt,
-				Actor:    "ResetTrafficJob",
-				Key:      "clients",
-				Action:   "reset",
-				Obj:      json.RawMessage("\"all\""),
-			}).Error; err != nil {
-				return err
-			}
-			LastUpdate = dt
-		}
-		return nil
-	})
-	if err != nil {
-		return nil, err
 	}
-	return inboundIds, nil
+
+	return nil
 }
 
 func setConfigIdentity(client *model.Client) error {

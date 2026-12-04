@@ -118,6 +118,9 @@ func InitDB(dbPath string) error {
 		return err
 	}
 
+	if err = normalizeInboundEnable(db); err != nil {
+		return err
+	}
 	err = db.AutoMigrate(schemaModels()...)
 	if err != nil {
 		return err

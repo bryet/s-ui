@@ -3,13 +3,11 @@ package service
 import (
 	"encoding/json"
 	"fmt"
-	"os"
 	"strconv"
 	"strings"
 
 	"github.com/alireza0/s-ui/database"
 	"github.com/alireza0/s-ui/database/model"
-	"github.com/alireza0/s-ui/logger"
 	"github.com/alireza0/s-ui/util"
 	"github.com/alireza0/s-ui/util/common"
 
@@ -54,14 +52,18 @@ func (s *InboundService) GetAll() (*[]map[string]interface{}, error) {
 	}
 	var data []map[string]interface{}
 	for _, inbound := range inbounds {
+		enabled, err := inbound.IsEnabled()
+		if err != nil {
+			return nil, err
+		}
 		var shadowtls_version uint
 		ss_managed := false
 		inbData := map[string]interface{}{
 			"id":     inbound.Id,
 			"type":   inbound.Type,
 			"tag":    inbound.Tag,
-			"enable": inbound.Enable,
 			"tls_id": inbound.TlsId,
+			"enable": enabled,
 		}
 		if inbound.Options != nil {
 			var restFields map[string]json.RawMessage
@@ -103,6 +105,8 @@ func (s *InboundService) FromIds(ids []uint) ([]*model.Inbound, error) {
 	return inbounds, nil
 }
 
+// Save writes the database portion. ConfigService coordinates the runtime
+// change and restores the previous listener if the transaction cannot commit.
 func (s *InboundService) Save(tx *gorm.DB, act string, data json.RawMessage, initUserIds string, hostname string) error {
 	var err error
 
@@ -127,58 +131,21 @@ func (s *InboundService) Save(tx *gorm.DB, act string, data json.RawMessage, ini
 			}
 		}
 
-		if corePtr.IsRunning() {
-			if act == "edit" {
-				err = corePtr.RemoveInbound(oldTag)
-				if err != nil && err != os.ErrInvalid {
-					return err
-				}
-				// Removing the listener leaves accepted connections open
-				if box := corePtr.GetInstance(); box != nil && !inbound.Enable {
-					box.SessionTracker().CloseByInbound(oldTag)
-				}
-			}
-
-			if inbound.Enable {
-				inboundConfig, err := inbound.MarshalJSON()
-				if err != nil {
-					return err
-				}
-
-				if act == "edit" {
-					inboundConfig, err = s.addUsers(tx, inboundConfig, inbound.Id, inbound.Type)
-				} else {
-					inboundConfig, err = s.initUsers(tx, inboundConfig, initUserIds, inbound.Type)
-				}
-				if err != nil {
-					return err
-				}
-
-				err = corePtr.AddInbound(inboundConfig)
-				if err != nil {
-					return err
-				}
-			}
-		}
-
 		err = util.FillOutJson(&inbound, hostname)
 		if err != nil {
 			return err
 		}
 
-		// Create skips a false bool for the column default and reads the
-		// default back into the struct, so the flag is kept and set after it
-		enable := inbound.Enable
+		enabled := inbound.Enable
 		err = tx.Save(&inbound).Error
 		if err != nil {
 			return err
 		}
-		if act == "new" && !enable {
-			inbound.Enable = false
-			err = tx.Model(model.Inbound{}).Where("id = ?", inbound.Id).Update("enable", false).Error
-			if err != nil {
+		if !enabled {
+			if err = tx.Model(&inbound).Update("enable", false).Error; err != nil {
 				return err
 			}
+			inbound.Enable = false
 		}
 		switch act {
 		case "new":
@@ -189,17 +156,30 @@ func (s *InboundService) Save(tx *gorm.DB, act string, data json.RawMessage, ini
 		if err != nil {
 			return err
 		}
+	case "toggle":
+		var toggle struct {
+			Id     uint  `json:"id"`
+			Enable *bool `json:"enable"`
+		}
+		if err = json.Unmarshal(data, &toggle); err != nil {
+			return err
+		}
+		if toggle.Id == 0 || toggle.Enable == nil {
+			return common.NewError("inbound id and boolean enable are required")
+		}
+		var inbound model.Inbound
+		if err = tx.First(&inbound, toggle.Id).Error; err != nil {
+			return err
+		}
+		if err = inbound.SetEnabled(*toggle.Enable); err != nil {
+			return err
+		}
+		return tx.Model(&inbound).Update("enable", inbound.Enable).Error
 	case "del":
 		var tag string
 		err = json.Unmarshal(data, &tag)
 		if err != nil {
 			return err
-		}
-		if corePtr.IsRunning() {
-			err = corePtr.RemoveInbound(tag)
-			if err != nil && err != os.ErrInvalid {
-				return err
-			}
 		}
 		var id uint
 		err = tx.Model(model.Inbound{}).Select("id").Where("tag = ?", tag).Scan(&id).Error
@@ -242,8 +222,7 @@ func (s *InboundService) UpdateOutJsons(tx *gorm.DB, inboundIds []uint, hostname
 
 func (s *InboundService) GetAllConfig(db *gorm.DB) ([]json.RawMessage, error) {
 	var inboundsJson []json.RawMessage
-	var inbounds []*model.Inbound
-	err := db.Model(model.Inbound{}).Preload("Tls").Where("enable = ?", true).Find(&inbounds).Error
+	inbounds, err := s.enabledInbounds(db, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -261,9 +240,34 @@ func (s *InboundService) GetAllConfig(db *gorm.DB) ([]json.RawMessage, error) {
 	return inboundsJson, nil
 }
 
+// All paths that start or update listeners use this selection, so a user or
+// TLS change cannot bring a disabled inbound back online. Nil selects all;
+// an empty, non-nil ID list selects none.
+func (s *InboundService) enabledInbounds(db *gorm.DB, ids []uint) ([]*model.Inbound, error) {
+	var inbounds []*model.Inbound
+	query := db.Model(model.Inbound{}).Preload("Tls")
+	if ids != nil {
+		query = query.Where("id in ?", ids)
+	}
+	if err := query.Find(&inbounds).Error; err != nil {
+		return nil, err
+	}
+	active := make([]*model.Inbound, 0, len(inbounds))
+	for _, inbound := range inbounds {
+		enabled, err := inbound.IsEnabled()
+		if err != nil {
+			return nil, err
+		}
+		if enabled {
+			active = append(active, inbound)
+		}
+	}
+	return active, nil
+}
+
 func (s *InboundService) hasUser(inboundType string) bool {
 	switch inboundType {
-	case "mixed", "socks", "http", "shadowsocks", "vmess", "trojan", "naive", "hysteria", "shadowtls", "tuic", "hysteria2", "vless", "anytls", "snell":
+	case "l2tp", "mixed", "socks", "http", "shadowsocks", "vmess", "trojan", "naive", "hysteria", "shadowtls", "tuic", "hysteria2", "vless", "anytls", "snell":
 		return true
 	}
 	return false
@@ -320,8 +324,8 @@ func (s *InboundService) addUsers(db *gorm.DB, inboundJson []byte, inboundId uin
 		return nil, err
 	}
 
-	condition := fmt.Sprintf("%d IN (SELECT json_each.value FROM json_each(CAST(clients.inbounds AS TEXT)))", inboundId)
-	inbound["users"], err = s.fetchUsers(db, inboundType, condition, nil, inbound)
+	condition := "? IN (SELECT json_each.value FROM json_each(CAST(clients.inbounds AS TEXT)))"
+	inbound["users"], err = s.fetchUsers(db, inboundType, condition, []any{inboundId}, inbound)
 	if err != nil {
 		return nil, err
 	}
@@ -384,92 +388,4 @@ func (s *InboundService) enabledClientNames(tx *gorm.DB, inboundId uint) (map[st
 		keep[name] = struct{}{}
 	}
 	return keep, nil
-}
-
-func (s *InboundService) UpdateInboundsUsers(tx *gorm.DB, ids []uint) error {
-	// Held for the whole loop below, which interleaves DB queries with core
-	// calls. Re-reading the instance after each query would let a restart
-	// swap the box mid-loop; a nil here just means the core is down.
-	box := corePtr.GetInstance()
-	if box == nil {
-		return nil
-	}
-	var inbounds []*model.Inbound
-	// A disabled inbound is not in the core, and re-adding it here would turn it back on
-	err := tx.Model(model.Inbound{}).Preload("Tls").Where("id in ? AND enable = ?", ids, true).Find(&inbounds).Error
-	if err != nil {
-		return err
-	}
-	for _, inbound := range inbounds {
-		inboundConfig, err := inbound.MarshalJSON()
-		if err != nil {
-			return err
-		}
-		inboundConfig, err = s.addUsers(tx, inboundConfig, inbound.Id, inbound.Type)
-		if err != nil {
-			return err
-		}
-
-		handled, err := corePtr.UpdateInboundUsers(inboundConfig)
-		if err != nil {
-			return err
-		}
-		if handled {
-			// Disconnect only users no longer enabled on this inbound
-			keep, err := s.enabledClientNames(tx, inbound.Id)
-			if err != nil {
-				return err
-			}
-			closed := box.SessionTracker().CloseByInboundUsers(inbound.Tag, keep)
-			cut := corePtr.CloseInboundUserSessions(inbound.Tag, keep)
-			logger.Debug("updated users of inbound ", inbound.Tag, " in place, closed ", closed, " stale connections and ", cut, " sessions")
-			continue
-		}
-
-		// Fallback: full restart for protocols without in-place user updates
-		err = corePtr.RemoveInbound(inbound.Tag)
-		if err != nil && err != os.ErrInvalid {
-			return err
-		}
-		box.SessionTracker().CloseByInbound(inbound.Tag)
-		err = corePtr.AddInbound(inboundConfig)
-		if err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func (s *InboundService) RestartInbounds(tx *gorm.DB, ids []uint) error {
-	box := corePtr.GetInstance()
-	if box == nil {
-		return nil
-	}
-	var inbounds []*model.Inbound
-	err := tx.Model(model.Inbound{}).Preload("Tls").Where("id in ? AND enable = ?", ids, true).Find(&inbounds).Error
-	if err != nil {
-		return err
-	}
-	for _, inbound := range inbounds {
-		err = corePtr.RemoveInbound(inbound.Tag)
-		if err != nil && err != os.ErrInvalid {
-			return err
-		}
-		// Close all existing connections
-		box.SessionTracker().CloseByInbound(inbound.Tag)
-
-		inboundConfig, err := inbound.MarshalJSON()
-		if err != nil {
-			return err
-		}
-		inboundConfig, err = s.addUsers(tx, inboundConfig, inbound.Id, inbound.Type)
-		if err != nil {
-			return err
-		}
-		err = corePtr.AddInbound(inboundConfig)
-		if err != nil {
-			return err
-		}
-	}
-	return nil
 }

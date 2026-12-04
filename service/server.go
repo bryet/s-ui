@@ -40,6 +40,13 @@ var singboxVersion = func() string {
 	if !ok {
 		return ""
 	}
+	return linkedSingboxVersion(info)
+}()
+
+func linkedSingboxVersion(info *debug.BuildInfo) string {
+	if info == nil {
+		return ""
+	}
 	for _, dep := range info.Deps {
 		if dep.Path == "github.com/sagernet/sing-box" {
 			if dep.Replace != nil {
@@ -49,7 +56,7 @@ var singboxVersion = func() string {
 		}
 	}
 	return ""
-}()
+}
 
 func (s *ServerService) GetStatus(request string) *map[string]interface{} {
 	status := make(map[string]interface{}, 0)

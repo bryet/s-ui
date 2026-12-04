@@ -2,8 +2,10 @@ package service
 
 import (
 	"encoding/json"
+	"fmt"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/alireza0/s-ui/core"
@@ -11,10 +13,12 @@ import (
 	"github.com/alireza0/s-ui/database/model"
 	"github.com/alireza0/s-ui/logger"
 	"github.com/alireza0/s-ui/util/common"
+
+	"gorm.io/gorm"
 )
 
 var (
-	LastUpdate int64
+	LastUpdate atomic.Int64
 	corePtr    *core.Core
 
 	// Serialises whole start/stop/restart/maintenance sequences, not just a
@@ -76,25 +80,29 @@ func (s *ConfigService) GetConfig(data string) (*[]byte, error) {
 			return nil, err
 		}
 	}
+	return s.getConfigAt(database.GetDB(), data)
+}
+
+func (s *ConfigService) getConfigAt(db *gorm.DB, data string) (*[]byte, error) {
 	singboxConfig := SingBoxConfig{}
-	err = json.Unmarshal([]byte(data), &singboxConfig)
+	err := json.Unmarshal([]byte(data), &singboxConfig)
 	if err != nil {
 		return nil, err
 	}
 
-	singboxConfig.Inbounds, err = s.InboundService.GetAllConfig(database.GetDB())
+	singboxConfig.Inbounds, err = s.InboundService.GetAllConfig(db)
 	if err != nil {
 		return nil, err
 	}
-	singboxConfig.Outbounds, err = s.OutboundService.GetAllConfig(database.GetDB())
+	singboxConfig.Outbounds, err = s.OutboundService.GetAllConfig(db)
 	if err != nil {
 		return nil, err
 	}
-	singboxConfig.Services, err = s.ServicesService.GetAllConfig(database.GetDB())
+	singboxConfig.Services, err = s.ServicesService.GetAllConfig(db)
 	if err != nil {
 		return nil, err
 	}
-	singboxConfig.Endpoints, err = s.EndpointService.GetAllConfig(database.GetDB())
+	singboxConfig.Endpoints, err = s.EndpointService.GetAllConfig(db)
 	if err != nil {
 		return nil, err
 	}
@@ -249,6 +257,16 @@ func (s *ConfigService) startCoreLocked(bypassCooldown bool) error {
 		return nil
 	}
 
+	// A dead L2TP worker can leave the other listeners of its box alive.
+	// Release that box before recovery binds the same ports again.
+	if corePtr.GetInstance() != nil {
+		if err := corePtr.HealthError(); err != nil {
+			logger.Error("core health check: ", err)
+		}
+		if err := corePtr.Stop(); err != nil {
+			return err
+		}
+	}
 	logger.Info("starting core")
 	rawConfig, err := s.GetConfig("")
 	if err != nil {
@@ -293,37 +311,6 @@ func (s *ConfigService) RestartCore() error {
 	return s.startCoreLocked(true)
 }
 
-func (s *ConfigService) restartCoreWithConfig(config json.RawMessage) error {
-	if !lifecycleMu.TryLock() {
-		return nil
-	}
-	defer lifecycleMu.Unlock()
-
-	if s.inMaintenance() {
-		// The config is saved either way; it takes effect when the core is
-		// started again.
-		return nil
-	}
-
-	if corePtr.IsRunning() {
-		if err := corePtr.Stop(); err != nil {
-			logger.Error("restart sing-box err (stop):", err.Error())
-			return err
-		}
-	}
-	rawConfig, err := s.GetConfig(string(config))
-	if err != nil {
-		logger.Error("restart sing-box err (get config):", err.Error())
-		return err
-	}
-	if err := corePtr.Start(*rawConfig); err != nil {
-		logger.Error("restart sing-box err (start):", err.Error())
-		return err
-	}
-	logger.Info("sing-box restarted with new config")
-	return nil
-}
-
 // SetMaintenance takes the core out of service, or puts it back. The setting is
 // written first so the watchdog will not restart what was just stopped, and the
 // blocking lock means an in-flight start has finished before we look at
@@ -336,7 +323,7 @@ func (s *ConfigService) SetMaintenance(enabled bool) error {
 		return err
 	}
 	if enabled {
-		if !corePtr.IsRunning() {
+		if corePtr.GetInstance() == nil {
 			return nil
 		}
 		logger.Warning("maintenance mode on: stopping core, clients cannot connect until it is turned off")
@@ -371,48 +358,37 @@ func (s *ConfigService) CheckOutbound(tag string, link string) core.CheckOutboun
 	return corePtr.CheckOutbound(tag, link)
 }
 
-func (s *ConfigService) Save(obj string, act string, data json.RawMessage, initUsers string, loginUser string, hostname string) ([]string, error) {
-	var err error
-	var objs []string = []string{obj}
-	// Set when the config object changed. The restart waits for the commit, or
-	// a later rollback leaves the core running a config that was never saved.
-	var restartWith json.RawMessage
-
-	db := database.GetDB()
-	tx := db.Begin()
-	defer func() {
-		// A panic leaves err nil, which would otherwise commit a half-applied
-		// transaction while gin tells the operator the save failed.
-		if r := recover(); r != nil {
-			tx.Rollback()
-			panic(r)
+func (s *ConfigService) Save(obj string, act string, data json.RawMessage, initUsers string, loginUser string, hostname string) (objs []string, err error) {
+	lifecycleMu.Lock()
+	defer lifecycleMu.Unlock()
+	if obj == "config" || obj == "outbounds" {
+		return s.savePolicy(obj, act, data, loginUser)
+	}
+	if obj == "inbounds" {
+		var runtime inboundRuntime
+		if corePtr.GetInstance() != nil {
+			runtime = corePtr
 		}
+		objs, err = s.InboundService.saveAndApply(database.GetDB(), runtime, act, data, initUsers, loginUser, hostname)
 		if err != nil {
-			tx.Rollback()
-			return
+			return nil, err
 		}
-		if cErr := tx.Commit().Error; cErr != nil {
-			logger.Error("failed to commit config save: ", cErr)
-			return
-		}
-		if restartWith != nil {
-			// Detached: a restart takes seconds and this is an HTTP handler.
-			// The recover is required -- a panic here is outside gin's reach.
-			go func() {
-				defer func() {
-					if r := recover(); r != nil {
-						logger.Error("panic while restarting core with new config: ", r)
-					}
-				}()
-				_ = s.restartCoreWithConfig(restartWith)
-			}()
-			return
-		}
-		// Try to start core if it is not running
+		LastUpdate.Store(time.Now().Unix())
 		if !corePtr.IsRunning() {
-			s.StartCore()
+			err = s.startCoreLocked(false)
 		}
-	}()
+		return objs, err
+	}
+	tx := database.GetDB().Begin()
+	if tx.Error != nil {
+		return nil, tx.Error
+	}
+	defer tx.Rollback()
+	before, err := s.snapshotRuntime(tx, obj)
+	if err != nil {
+		return nil, err
+	}
+	objs = []string{obj}
 
 	switch obj {
 	case "clients":
@@ -420,36 +396,17 @@ func (s *ConfigService) Save(obj string, act string, data json.RawMessage, initU
 		inboundIds, err = s.ClientService.Save(tx, act, data, hostname)
 		if err == nil && len(inboundIds) > 0 {
 			objs = append(objs, "inbounds")
-			err = s.InboundService.UpdateInboundsUsers(tx, inboundIds)
-			if err != nil {
-				return nil, common.NewErrorf("failed to update users for inbounds: %v", err)
-			}
 		}
 	case "tls":
 		err = s.TlsService.Save(tx, act, data, hostname)
-		objs = append(objs, "clients", "inbounds")
-	case "inbounds":
-		err = s.InboundService.Save(tx, act, data, initUsers, hostname)
-		objs = append(objs, "clients")
-	case "outbounds":
-		err = s.OutboundService.Save(tx, act, data)
+		objs = append(objs, "clients", "inbounds", "services")
 	case "services":
 		err = s.ServicesService.Save(tx, act, data)
 	case "endpoints":
 		err = s.EndpointService.Save(tx, act, data)
-	case "config":
-		err = s.SettingService.SaveConfig(tx, data)
-		if err != nil {
-			return nil, err
-		}
-		configData := make(json.RawMessage, len(data))
-		copy(configData, data)
-		restartWith = configData
 	case "settings":
 		remarkPrefix := s.SettingService.SubRemarkPrefix(tx)
 		err = s.SettingService.Save(tx, data)
-		// Stored client links carry the remark prefix, so flipping it has to
-		// rebuild them, the way a TLS edit does.
 		if err == nil && s.SettingService.SubRemarkPrefix(tx) != remarkPrefix {
 			var inbounds []model.Inbound
 			err = tx.Model(model.Inbound{}).Preload("Tls").Find(&inbounds).Error
@@ -464,42 +421,42 @@ func (s *ConfigService) Save(obj string, act string, data json.RawMessage, initU
 	if err != nil {
 		return nil, err
 	}
-
-	dt := time.Now().Unix()
-	err = tx.Create(&model.Changes{
-		DateTime: dt,
-		Actor:    loginUser,
-		Key:      obj,
-		Action:   act,
-		Obj:      data,
-	}).Error
+	if err = tx.Create(&model.Changes{DateTime: time.Now().Unix(), Actor: loginUser, Key: obj, Action: act, Obj: data}).Error; err != nil {
+		return nil, err
+	}
+	after, err := s.snapshotRuntime(tx, obj)
 	if err != nil {
 		return nil, err
 	}
+	if err = applyRuntimeChanges(runtimeChanges(before, after), func() error { return tx.Commit().Error }); err != nil {
+		return nil, err
+	}
+	LastUpdate.Store(time.Now().Unix())
+	if !corePtr.IsRunning() {
+		err = s.startCoreLocked(false)
+	}
+	return objs, err
+}
 
-	LastUpdate = time.Now().Unix()
+var revisionEpoch = common.Random(16)
 
-	return objs, nil
+// Revision is server-issued: browser clocks and second-level timestamps cannot
+// distinguish multiple commits in the same second. The epoch forces a refresh
+// after a process restart.
+func (s *ConfigService) Revision() (string, error) {
+	var revision uint64
+	if err := database.GetDB().Model(model.Changes{}).Select("COALESCE(MAX(id), 0)").Scan(&revision).Error; err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("r:%s:%d", revisionEpoch, revision), nil
 }
 
 func (s *ConfigService) CheckChanges(lu string) (bool, error) {
-	if lu == "" {
-		return true, nil
-	}
-	intLu, err := strconv.ParseInt(lu, 10, 64)
+	revision, err := s.Revision()
 	if err != nil {
 		return false, err
 	}
-	if LastUpdate == 0 {
-		db := database.GetDB()
-		var count int64
-		err := db.Model(model.Changes{}).Where("date_time > ?", intLu).Count(&count).Error
-		if err == nil {
-			LastUpdate = time.Now().Unix()
-		}
-		return count > 0, err
-	}
-	return LastUpdate > intLu, nil
+	return lu != revision, nil
 }
 
 func (s *ConfigService) GetChanges(actor string, chngKey string, count string) []model.Changes {

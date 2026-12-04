@@ -147,6 +147,11 @@ func vmess(data string, i int) (*map[string]interface{}, string, error) {
 		if tls_insecure {
 			tls["insecure"] = true
 		}
+		if value, ok := dataJson["ech"].(string); ok {
+			if ech := echFromLink(value); ech != nil {
+				tls["ech"] = ech
+			}
+		}
 		if len(tls_fp) > 0 {
 			tls["utls"] = map[string]interface{}{
 				"enabled":     true,
@@ -320,6 +325,14 @@ func hy2(u *url.URL, i int) (*map[string]interface{}, string, error) {
 		hy2["obfs"] = map[string]interface{}{
 			"type":     obfs,
 			"password": query.Get("obfs-password"),
+		}
+		if obfs == "gecko" {
+			options := hy2["obfs"].(map[string]interface{})
+			for _, key := range []string{"min_packet_size", "max_packet_size"} {
+				if size, err := strconv.Atoi(query.Get("obfs-" + strings.ReplaceAll(key, "_", "-"))); err == nil && size > 0 {
+					options[key] = float64(size)
+				}
+			}
 		}
 	}
 	if len(mport) > 0 {

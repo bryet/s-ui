@@ -105,3 +105,47 @@ func TestECHFromLinkForms(t *testing.T) {
 		t.Errorf("empty = %v, want nil", ech)
 	}
 }
+
+func TestECHConfigBase64AcceptsTypedLines(t *testing.T) {
+	for _, value := range []interface{}{
+		[]string{"-----BEGIN ECH CONFIGS-----", " AAE= ", "-----END ECH CONFIGS-----"},
+		[]interface{}{"-----BEGIN ECH CONFIGS-----", " AAE= ", "-----END ECH CONFIGS-----"},
+	} {
+		if got := ECHConfigBase64(value); got != "AAE=" {
+			t.Fatalf("config = %q", got)
+		}
+	}
+}
+
+func TestVmessECHSurvivesGeneratedLinkImport(t *testing.T) {
+	tlsRow, want := echTls(t, true)
+	inbound := inboundFor(t, "vmess", nil)
+	inbound.TlsId, inbound.Tls = 1, tlsRow
+	links := LinkGenerator(clientConfigFor(t, "vmess", map[string]interface{}{"uuid": "11111111-1111-1111-1111-111111111111"}), inbound, "example.test", "")
+	if len(links) != 1 {
+		t.Fatalf("links = %v", links)
+	}
+	out, _, err := GetOutbound(links[0], 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tls, _ := (*out)["tls"].(map[string]interface{})
+	ech, _ := tls["ech"].(map[string]interface{})
+	if got := ECHConfigBase64(ech["config"]); got != want {
+		t.Fatalf("imported ECH = %q, want %q", got, want)
+	}
+}
+
+func TestECHServerSwitchOverridesStaleClientFlag(t *testing.T) {
+	for _, server := range []json.RawMessage{
+		json.RawMessage(`{"enabled":true,"ech":{"enabled":false}}`),
+		json.RawMessage(`{"enabled":true}`),
+	} {
+		row := &model.Tls{Server: server, Client: json.RawMessage(`{"ech":{"enabled":true,"config":["stale"]}}`)}
+		out := prepareTls(row)
+		ech, _ := out["ech"].(map[string]interface{})
+		if ech["enabled"] != false {
+			t.Fatalf("disabled server kept client ECH enabled: %v", ech)
+		}
+	}
+}

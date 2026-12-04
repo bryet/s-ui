@@ -42,8 +42,12 @@ func outboundName(outbound adapter.Outbound) string {
 	return "outbound/" + outbound.Type() + "[" + outbound.Tag() + "]"
 }
 
-// Initialize resolves the default outbound while the box is being created, as
-// upstream does, so that route rule validation already sees the fallback.
+// Prepare owns constructed components before candidate initialization.
+func (m *OutboundManager) Prepare(scope *adapter.Scope) {
+	m.scopes.bind(scope)
+}
+
+// Initialize resolves fallbacks before sing-box 1.14.7 validates rule actions.
 func (m *OutboundManager) Initialize(defaultOutboundFallback func() (adapter.Outbound, error)) error {
 	m.access.Lock()
 	defer m.access.Unlock()
@@ -62,6 +66,11 @@ func (m *OutboundManager) Initialize(defaultOutboundFallback func() (adapter.Out
 		m.outbounds = append(m.outbounds, directOutbound)
 		m.outboundByTag[directOutbound.Tag()] = directOutbound
 		m.defaultOutbound = directOutbound
+		if lifecycle, ok := directOutbound.(adapter.Lifecycle); ok {
+			if err := m.scopes.prepare(outboundName(directOutbound), lifecycle); err != nil {
+				return err
+			}
+		}
 	}
 	return nil
 }
@@ -221,21 +230,25 @@ func (m *OutboundManager) Create(ctx context.Context, router adapter.Router, log
 	if tag == "" {
 		return os.ErrInvalid
 	}
-	outbound, err := m.registry.CreateOutbound(ctx, router, logger, tag, outboundType, options)
-	if err != nil {
-		return err
-	}
 	m.access.RLock()
 	_, loaded := m.outboundByTag[tag]
 	m.access.RUnlock()
 	if loaded {
 		return E.New("duplicate outbound tag: ", tag)
 	}
+	outbound, err := m.registry.CreateOutbound(ctx, router, logger, tag, outboundType, options)
+	if err != nil {
+		return err
+	}
 	lifecycle, isLifecycle := outbound.(adapter.Lifecycle)
 	// Started outside the lock: starting looks the dependencies up again.
 	if started, stage := m.scopes.current(); started && isLifecycle {
 		err = m.scopes.startHot(outboundName(outbound), lifecycle, stage)
 		if err != nil {
+			return err
+		}
+	} else if isLifecycle {
+		if err = m.scopes.prepare(outboundName(outbound), lifecycle); err != nil {
 			return err
 		}
 	}

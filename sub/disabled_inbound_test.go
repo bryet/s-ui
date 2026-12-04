@@ -3,57 +3,106 @@ package sub
 import (
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/alireza0/s-ui/database"
 	"github.com/alireza0/s-ui/database/model"
 )
 
-// A disabled inbound is not listening, so its links must not be served. #1327
 func TestSubsSkipDisabledInbounds(t *testing.T) {
-	if err := database.InitDB(filepath.Join(t.TempDir(), "test.db")); err != nil {
+	if err := database.InitDB(filepath.Join(t.TempDir(), "disabled.db")); err != nil {
 		t.Fatal(err)
 	}
 	db := database.GetDB()
-	inbounds := []model.Inbound{{Type: "mixed", Tag: "on", Enable: true}, {Type: "mixed", Tag: "off", Enable: true}}
+	sqlDB, err := db.DB()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = sqlDB.Close() })
+	inbounds := []model.Inbound{
+		{Type: "socks", Tag: "on", Options: json.RawMessage(`{}`), Addrs: json.RawMessage(`[]`), OutJson: json.RawMessage(`{"type":"socks","tag":"on","server":"192.0.2.1","server_port":1080}`)},
+		{Type: "socks", Tag: "off", Options: json.RawMessage(`{"enable":false}`), Addrs: json.RawMessage(`[]`), OutJson: json.RawMessage(`{"type":"socks","tag":"off","server":"192.0.2.2","server_port":1080}`)},
+	}
 	if err := db.Create(&inbounds).Error; err != nil {
 		t.Fatal(err)
 	}
-	if err := db.Model(model.Inbound{}).Where("tag = ?", "off").Update("enable", false).Error; err != nil {
-		t.Fatal(err)
-	}
+	original := json.RawMessage(`[
+		{"type":"local","remark":"on","uri":"socks5://192.0.2.1:1080#on"},
+		{"type":"local","remark":"off","uri":"socks5://192.0.2.2:1080#off"},
+		{"type":"external","remark":"off","uri":"socks5://192.0.2.3:1080#external"}
+	]`)
 	client := model.Client{
-		Name:     "alice",
-		Enable:   true,
-		Inbounds: json.RawMessage(`[1,2]`),
-		Links: json.RawMessage(`[
-			{"type":"local","remark":"on","uri":"socks://on"},
-			{"type":"local","remark":"off","uri":"socks://off"},
-			{"type":"external","remark":"off","uri":"socks://ext"}
-		]`),
+		Name: "disabled-test", Enable: true, Config: json.RawMessage(`{"socks":{}}`),
+		Inbounds: json.RawMessage(fmt.Sprintf("[%d,%d]", inbounds[0].Id, inbounds[1].Id)), Links: original,
 	}
 	if err := db.Create(&client).Error; err != nil {
 		t.Fatal(err)
 	}
-
-	result, _, err := (&SubService{}).GetSubs("alice")
-	if err != nil {
+	for _, enabled := range []bool{false, true, false} {
+		if err := inbounds[1].SetEnabled(enabled); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Model(&inbounds[1]).Update("enable", enabled).Error; err != nil {
+			t.Fatal(err)
+		}
+		for _, happ := range []bool{false, true} {
+			var result *string
+			var err error
+			service := &SubService{}
+			if happ {
+				result, _, err = service.getSubs(client.Name, happLinks)
+			} else {
+				result, _, err = service.GetSubs(client.Name)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			body := *result
+			if encode, _ := service.GetSubEncode(); encode {
+				decoded, err := base64.StdEncoding.DecodeString(body)
+				if err != nil {
+					t.Fatal(err)
+				}
+				body = string(decoded)
+			}
+			if strings.Contains(body, "192.0.2.2") != enabled || !strings.Contains(body, "192.0.2.3") {
+				t.Fatalf("enabled=%v happ=%v: %s", enabled, happ, body)
+			}
+		}
+		_, selected, err := (&JsonService{}).getData(client.Name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := 1
+		if enabled {
+			want++
+		}
+		if len(selected) != want {
+			t.Fatalf("JSON/Clash selected %d inbounds, want %d", len(selected), want)
+		}
+		for _, format := range []string{"json", "clash"} {
+			var result *string
+			if format == "json" {
+				result, _, err = (&JsonService{}).GetJson(client.Name, format)
+			} else {
+				result, _, err = (&ClashService{}).GetClash(client.Name)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if strings.Contains(*result, "192.0.2.2") != enabled || !strings.Contains(*result, "192.0.2.3") {
+				t.Fatalf("%s enabled=%v: %s", format, enabled, *result)
+			}
+		}
+	}
+	var stored model.Client
+	if err := db.First(&stored, client.Id).Error; err != nil {
 		t.Fatal(err)
 	}
-	decoded, err := base64.StdEncoding.DecodeString(*result)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if string(decoded) != "socks://on\nsocks://ext" {
-		t.Fatalf("links = %q, want the enabled local link and the external one", decoded)
-	}
-
-	_, ins, err := (&JsonService{}).getData("alice")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(ins) != 1 || ins[0].Tag != "on" {
-		t.Fatalf("json/clash subs got inbounds %v, want only the enabled one", ins)
+	if string(stored.Links) != string(original) {
+		t.Fatal("subscription rendering mutated stored links")
 	}
 }
