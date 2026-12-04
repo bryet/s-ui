@@ -59,7 +59,7 @@ jobs:
           test -s dist/index.html
 
       - name: Upload frontend artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: frontend-dist
           path: frontend/dist/
@@ -233,7 +233,7 @@ jobs:
           tar -czf "s-ui-linux-$TARGET_ARCH.tar.gz" s-ui
 
       - name: Upload backend artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: build-linux-${{ matrix.arch }}
           path: s-ui-linux-${{ matrix.arch }}.tar.gz
