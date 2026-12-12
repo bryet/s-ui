@@ -1,0 +1,60 @@
+.DS_Store
+dist/
+release/
+backup/
+bin/
+db/
+sui
+web/html
+main
+tmp
+.sync*
+*.tar.gz
+# Frontend sources and tests must remain eligible for version control.
+# If frontend is a tracked submodule, commit its changes in that repository.
+/frontend/node_modules/
+/frontend/dist/
+/frontend_dist/
+/frontend/.vite/
+/frontend/.vitest/
+/frontend/coverage/
+/frontend/test-results/
+/frontend/playwright-report/
+/frontend/blob-report/
+/frontend/*.tsbuildinfo
+
+# local env files
+.env.local
+.env.*.local
+
+# Log files
+*.log*
+.cache
+
+# Windows build artifacts
+*.exe
+*.zip
+s-ui-windows/
+sui-*.exe
+sui-*.zip
+windows/sui-*.exe
+
+# Editor directories and files
+.idea
+.vscode
+
+# L2TP/IPsec and s-ui build outputs (bin/ and web/html are ignored above)
+/sui-linux-*
+/l2tp-linux-*
+/libcronet.so
+*.test
+*.prof
+*.pprof
+
+# Go test coverage and reports; do not ignore *_test.go or *.test.ts sources
+/coverage/
+/coverage.out
+/coverage-*.out
+/coverage.html
+/coverage.xml
+/test-results/

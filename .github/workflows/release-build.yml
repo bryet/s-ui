@@ -1,0 +1,464 @@
+name: Build and Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Release tag and panel version (for example v1.6.10-l2tp.1)'
+        required: true
+        default: 'v1.6.10-l2tp.1'
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-build-${{ github.repository }}-${{ inputs.version }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  NODE_VERSION: '26.13.0'
+  GOTOOLCHAIN: local
+  GOWORK: 'off'
+  CRONET_GO_REPO: https://github.com/sagernet/cronet-go.git
+  BOOTLIN_BASE_URL: https://toolchains.bootlin.com/downloads/releases/toolchains
+
+jobs:
+  build-frontend:
+    name: Build frontend
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    outputs:
+      version: ${{ steps.set-version.outputs.version }}
+      source-date-epoch: ${{ steps.set-version.outputs.source-date-epoch }}
+    steps:
+      - name: Checkout repository and pinned frontend submodule if present
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.sha }}
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Validate version and source tag
+        id: set-version
+        env:
+          RELEASE_VERSION: ${{ inputs.version }}
+          SOURCE_COMMIT: ${{ github.sha }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          # The version becomes a tag and panel metadata, never a moving latest.
+          [[ "$RELEASE_VERSION" =~ ^v?[0-9][A-Za-z0-9._-]{0,63}$ ]] || {
+            echo 'Use a version such as v1.6.10-l2tp.1; only letters, digits, dots, underscores and hyphens.' >&2
+            exit 1
+          }
+          git check-ref-format "refs/tags/$RELEASE_VERSION"
+          test -s frontend/package.json
+          test -s frontend/package-lock.json
+          REF_JSON="$RUNNER_TEMP/sui-tag-ref.json"
+          REF_ERROR="$RUNNER_TEMP/sui-tag-ref.err"
+          if gh api "repos/$GH_REPO/git/ref/tags/$RELEASE_VERSION" > "$REF_JSON" 2> "$REF_ERROR"; then
+            TYPE=$(jq -r '.object.type' "$REF_JSON")
+            COMMIT=$(jq -r '.object.sha' "$REF_JSON")
+            for _ in {1..8}; do
+              [[ "$TYPE" == tag ]] || break
+              gh api "repos/$GH_REPO/git/tags/$COMMIT" > "$REF_JSON"
+              TYPE=$(jq -r '.object.type' "$REF_JSON")
+              COMMIT=$(jq -r '.object.sha' "$REF_JSON")
+            done
+            [[ "$TYPE" == commit && "$COMMIT" == "$SOURCE_COMMIT" ]] || {
+              echo 'Existing tag points to another source commit; choose a new version.' >&2
+              exit 1
+            }
+          elif ! grep -q 'HTTP 404' "$REF_ERROR"; then
+            cat "$REF_ERROR" >&2
+            exit 1
+          fi
+          printf 'version=%s\n' "$RELEASE_VERSION" >> "$GITHUB_OUTPUT"
+          printf 'source-date-epoch=%s\n' "$(git show -s --format=%ct HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Build frontend
+        working-directory: frontend
+        run: |
+          set -euo pipefail
+          npm ci --no-audit --no-fund
+          npm run build
+          test -s dist/index.html
+          test -d dist/assets
+          # Check packaging references only; do not run tests or the application.
+          python3 -I - dist <<'PY'
+          import pathlib, re, sys
+          root = pathlib.Path(sys.argv[1]).resolve()
+          html = (root / 'index.html').read_text()
+          refs = re.findall(r'(?:src|href)=["\'](\.?/?assets/[^"\']+)["\']', html)
+          if not refs:
+              raise SystemExit('Frontend entry contains no local asset references')
+          for ref in refs:
+              target = (root / ref.removeprefix('./').lstrip('/')).resolve()
+              if not target.is_relative_to(root) or not target.is_file():
+                  raise SystemExit(f'Missing frontend asset: {ref}')
+          PY
+
+      - name: Upload frontend artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: frontend-dist
+          path: frontend/dist/
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 6
+
+  build:
+    name: Build static Linux (${{ matrix.arch }})
+    needs: build-frontend
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix:
+        include:
+          - { arch: amd64, goarch: amd64, goarm: '', naive: true, elf_machine: 62 }
+          - { arch: arm64, goarch: arm64, goarm: '', naive: true, elf_machine: 183 }
+          - { arch: armv7, goarch: arm, goarm: '7', naive: true, elf_machine: 40 }
+          - arch: armv6
+            goarch: arm
+            goarm: '6'
+            naive: false
+            elf_machine: 40
+            bootlin: armv6-eabihf
+            toolchain: armv6-eabihf--musl--stable-2025.08-1.tar.xz
+            toolchain_sha256: 1a283f0936953c139d7171187414839c119997ea816de201f97e79ea3cfd6947
+          - arch: armv5
+            goarch: arm
+            goarm: '5'
+            naive: false
+            elf_machine: 40
+            bootlin: armv5-eabi
+            toolchain: armv5-eabi--musl--stable-2025.08-1.tar.xz
+            toolchain_sha256: 8cdb4ad70c6b5a66427fa3315fe3ddde1c19c90232674dec59045e04d2a36cf1
+          - { arch: '386', goarch: '386', goarm: '', naive: true, elf_machine: 3 }
+          - arch: s390x
+            goarch: s390x
+            goarm: ''
+            naive: false
+            elf_machine: 22
+            bootlin: s390x-z13
+            toolchain: s390x-z13--musl--stable-2025.08-1.tar.xz
+            toolchain_sha256: 23f536ff2bf1a9d3b93210465471996bc7c918fbb5702a277d8e1e42ffab8559
+    steps:
+      - name: Checkout backend
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Remove previous frontend assets
+        run: |
+          set -euo pipefail
+          rm -rf -- web/html
+
+      - name: Download frontend artifact
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: frontend-dist
+          path: web/html
+
+      - name: Set up Go
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - name: Cache Go modules and target build objects
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            ~/go/pkg/mod
+            ~/.cache/go-build
+          key: sui-go-${{ runner.os }}-${{ runner.arch }}-${{ matrix.arch }}-${{ matrix.naive }}-${{ hashFiles('go.mod', 'go.sum', 'build-tags.sh') }}-${{ github.sha }}
+          restore-keys: |
+            sui-go-${{ runner.os }}-${{ runner.arch }}-${{ matrix.arch }}-${{ matrix.naive }}-${{ hashFiles('go.mod', 'go.sum', 'build-tags.sh') }}-
+
+      - name: Download Go modules
+        run: |
+          set -euo pipefail
+          go mod download
+
+      # Keep Naive on the original four supported targets and pin toolchain
+      # source to the cronet-go module selected by the target project's go.mod.
+      - name: Resolve cronet-go commit
+        if: matrix.naive
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          CRONET_VERSION=$(go list -mod=readonly -m -f '{{.Version}}' github.com/sagernet/cronet-go)
+          CRONET_SHORT=${CRONET_VERSION##*-}
+          [[ "$CRONET_SHORT" =~ ^[0-9a-f]{12,40}$ ]]
+          CRONET_COMMIT=$(gh api "repos/SagerNet/cronet-go/commits/$CRONET_SHORT" --jq '.sha')
+          [[ "$CRONET_COMMIT" =~ ^[0-9a-f]{40}$ && "$CRONET_COMMIT" == "$CRONET_SHORT"* ]]
+          printf 'CRONET_COMMIT=%s\n' "$CRONET_COMMIT" >> "$GITHUB_ENV"
+
+      - name: Checkout cronet-go toolchain
+        if: matrix.naive
+        run: |
+          set -euo pipefail
+          CRONET_DIR="$RUNNER_TEMP/sui-cronet-go"
+          mkdir "$CRONET_DIR"
+          git -C "$CRONET_DIR" init
+          git -C "$CRONET_DIR" remote add origin "$CRONET_GO_REPO"
+          git -C "$CRONET_DIR" fetch --depth=1 origin "$CRONET_COMMIT"
+          git -C "$CRONET_DIR" checkout --detach FETCH_HEAD
+          [[ "$(git -C "$CRONET_DIR" rev-parse HEAD)" == "$CRONET_COMMIT" ]]
+          git -C "$CRONET_DIR" submodule update --init --recursive --depth=1
+
+      - name: Regenerate Debian keyring for cronet sysroot
+        if: matrix.naive
+        working-directory: ${{ runner.temp }}/sui-cronet-go
+        run: |
+          set -euo pipefail
+          rm -f naiveproxy/src/build/linux/sysroot_scripts/keyring.gpg
+          GPG_TTY=/dev/null ./naiveproxy/src/build/linux/sysroot_scripts/generate_keyring.sh
+
+      - name: Cache Chromium musl toolchain
+        if: matrix.naive
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            ${{ runner.temp }}/sui-cronet-go/naiveproxy/src/third_party/llvm-build/
+            ${{ runner.temp }}/sui-cronet-go/naiveproxy/src/gn/out/
+            ${{ runner.temp }}/sui-cronet-go/naiveproxy/src/chrome/build/pgo_profiles/
+            ${{ runner.temp }}/sui-cronet-go/naiveproxy/src/out/sysroot-build/
+          key: sui-chromium-${{ runner.os }}-${{ runner.arch }}-${{ matrix.arch }}-musl-v2-${{ env.CRONET_COMMIT }}
+
+      - name: Set up Chromium musl compiler
+        if: matrix.naive
+        working-directory: ${{ runner.temp }}/sui-cronet-go
+        env:
+          TARGET_ARCH: ${{ matrix.goarch }}
+        run: |
+          set -euo pipefail
+          go run -mod=readonly ./cmd/build-naive --target="linux/$TARGET_ARCH" --libc=musl download-toolchain
+          go run -mod=readonly ./cmd/build-naive --target="linux/$TARGET_ARCH" --libc=musl env > "$RUNNER_TEMP/sui-cronet-env.txt"
+          # Default env output is raw KEY=value, not shell code. Import only
+          # documented compiler fields; do not eval it or accept arbitrary keys.
+          python3 -I - "$RUNNER_TEMP/sui-cronet-env.txt" "$GITHUB_ENV" <<'PY'
+          import pathlib, shlex, sys
+          allowed = {'CC', 'CXX', 'CGO_LDFLAGS', 'QEMU_LD_PREFIX'}
+          values = {}
+          for line in pathlib.Path(sys.argv[1]).read_text().splitlines():
+              if not line.strip():
+                  continue
+              key, sep, value = line.partition('=')
+              if not sep or key not in allowed or key in values or not value or '\x00' in value or '\r' in value:
+                  raise SystemExit('Unexpected cronet compiler environment output')
+              values[key] = value
+          if set(values) != allowed:
+              raise SystemExit('Missing cronet compiler environment fields')
+          for key in ('CC', 'CXX'):
+              executable = pathlib.Path(shlex.split(values[key])[0])
+              if not executable.is_file():
+                  raise SystemExit(f'Missing compiler: {executable}')
+          if not pathlib.Path(values['QEMU_LD_PREFIX']).is_dir():
+              raise SystemExit('Missing musl sysroot')
+          with open(sys.argv[2], 'a') as output:
+              for key, value in values.items():
+                  output.write(f'{key}={value}\n')
+          PY
+
+      # Fixed archives/hashes from Bootlin's published .sha256 files. Updating
+      # a compiler requires an explicit workflow change, never a latest scan.
+      - name: Set up Bootlin musl compiler
+        if: ${{ !matrix.naive }}
+        env:
+          BOOTLIN_ARCH: ${{ matrix.bootlin }}
+          TOOLCHAIN_ARCHIVE: ${{ matrix.toolchain }}
+          TOOLCHAIN_SHA256: ${{ matrix.toolchain_sha256 }}
+        run: |
+          set -euo pipefail
+          DOWNLOAD_DIR=$(mktemp -d "$RUNNER_TEMP/sui-bootlin-download.XXXXXX")
+          TOOLCHAIN_DIR=$(mktemp -d "$RUNNER_TEMP/sui-bootlin-extract.XXXXXX")
+          curl --proto '=https' --tlsv1.2 --retry 3 --connect-timeout 20 --max-time 300 \
+            -fsSL "$BOOTLIN_BASE_URL/$BOOTLIN_ARCH/tarballs/$TOOLCHAIN_ARCHIVE" \
+            -o "$DOWNLOAD_DIR/$TOOLCHAIN_ARCHIVE"
+          printf '%s  %s\n' "$TOOLCHAIN_SHA256" "$DOWNLOAD_DIR/$TOOLCHAIN_ARCHIVE" | sha256sum --check --strict
+          tar -xJf "$DOWNLOAD_DIR/$TOOLCHAIN_ARCHIVE" -C "$TOOLCHAIN_DIR" --strip-components=1
+          BIN_DIR="$TOOLCHAIN_DIR/bin"
+          mapfile -t COMPILERS < <(find "$BIN_DIR" -maxdepth 1 -name '*-gcc' -executable | sort)
+          [[ "${#COMPILERS[@]}" -eq 1 ]] || {
+            echo 'Expected exactly one cross gcc in the verified toolchain' >&2
+            exit 1
+          }
+          COMPILER_TARGET=$("${COMPILERS[0]}" -dumpmachine)
+          [[ "$COMPILER_TARGET" == *musl* ]]
+          printf 'CC=%s\n' "${COMPILERS[0]}" >> "$GITHUB_ENV"
+          printf '%s\n' "$BIN_DIR" >> "$GITHUB_PATH"
+
+      - name: Build s-ui with embedded frontend
+        env:
+          RELEASE_VERSION: ${{ needs.build-frontend.outputs.version }}
+          SOURCE_DATE_EPOCH: ${{ needs.build-frontend.outputs.source-date-epoch }}
+          GOOS: linux
+          GOARCH: ${{ matrix.goarch }}
+          GOARM: ${{ matrix.goarm }}
+          GOAMD64: v1
+          CGO_ENABLED: '1'
+          BUILD_NAIVE: ${{ matrix.naive }}
+        run: |
+          set -euo pipefail
+          test -s web/html/index.html
+          printf '%s\n' "${RELEASE_VERSION#v}" > config/version
+          . ./build-tags.sh
+          if [ "$BUILD_NAIVE" = true ]; then PROFILE=release; else PROFILE=test; fi
+          TAGS="$(tags_for "$PROFILE"),netgo,osusergo"
+          LDFLAGS=$(ldflags_for "$PROFILE")
+          go build -mod=readonly -trimpath -buildvcs=false -tags "$TAGS" \
+            -ldflags "$LDFLAGS -linkmode external -extldflags '-static'" \
+            -o sui ./
+          {
+            printf 'release=%s\nsource_commit=%s\nprofile=%s\ntags=%s\n' "$RELEASE_VERSION" "$GITHUB_SHA" "$PROFILE" "$TAGS"
+            printf 'target=linux/%s\ngoarm=%s\nsource_date_epoch=%s\n' "$GOARCH" "$GOARM" "$SOURCE_DATE_EPOCH"
+            go version -m sui
+          } > "$RUNNER_TEMP/sui-buildinfo.txt"
+
+      - name: Verify static ELF and target architecture
+        env:
+          ELF_MACHINE: ${{ matrix.elf_machine }}
+        run: |
+          set -euo pipefail
+          file sui
+          python3 -I - sui "$ELF_MACHINE" <<'PY'
+          import struct, sys
+          with open(sys.argv[1], 'rb') as source:
+              header = source.read(20)
+          if len(header) < 20 or header[:4] != b'\x7fELF' or header[5] not in (1, 2):
+              raise SystemExit('Not a valid ELF binary')
+          endian = '<' if header[5] == 1 else '>'
+          machine = struct.unpack(endian + 'H', header[18:20])[0]
+          if machine != int(sys.argv[2]):
+              raise SystemExit(f'Wrong ELF architecture: {machine}')
+          PY
+          readelf -lW sui > "$RUNNER_TEMP/sui-program-headers.txt"
+          readelf -dW sui > "$RUNNER_TEMP/sui-dynamic.txt"
+          readelf --version-info sui > "$RUNNER_TEMP/sui-symbol-versions.txt"
+          readelf -SW sui > "$RUNNER_TEMP/sui-sections.txt"
+          if grep -q INTERP "$RUNNER_TEMP/sui-program-headers.txt" || \
+             grep -q '(NEEDED)' "$RUNNER_TEMP/sui-dynamic.txt" || \
+             grep -q 'GLIBC_' "$RUNNER_TEMP/sui-symbol-versions.txt"; then
+            echo 'Binary needs a dynamic loader/library or glibc; expected static musl' >&2
+            exit 1
+          fi
+          if grep -Eq '\.(debug_[[:alnum:]_]+|symtab)([[:space:]]|$)' "$RUNNER_TEMP/sui-sections.txt"; then
+            echo 'Binary still contains debug information or a symbol table' >&2
+            exit 1
+          fi
+
+      - name: Package installation archive
+        env:
+          TARGET_ARCH: ${{ matrix.arch }}
+          SOURCE_DATE_EPOCH: ${{ needs.build-frontend.outputs.source-date-epoch }}
+        run: |
+          set -euo pipefail
+          mkdir s-ui
+          install -m 755 sui s-ui/sui
+          install -m 644 s-ui.service s-ui/s-ui.service
+          install -m 755 s-ui.sh s-ui/s-ui.sh
+          install -m 644 LICENSE s-ui/LICENSE
+          install -m 644 "$RUNNER_TEMP/sui-buildinfo.txt" s-ui/BUILDINFO.txt
+          tar --sort=name --mtime="@$SOURCE_DATE_EPOCH" --owner=0 --group=0 --numeric-owner \
+            -cf - s-ui | gzip -n > "s-ui-linux-$TARGET_ARCH.tar.gz"
+          test -s "s-ui-linux-$TARGET_ARCH.tar.gz"
+
+      - name: Upload backend artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: build-linux-${{ matrix.arch }}
+          path: s-ui-linux-${{ matrix.arch }}.tar.gz
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
+
+  release:
+    name: Publish GitHub Release
+    needs: [build-frontend, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - name: Download backend artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: build-linux-*
+          path: dist
+          merge-multiple: true
+
+      - name: Verify complete release and generate checksums
+        working-directory: dist
+        run: |
+          set -euo pipefail
+          for arch in amd64 arm64 armv7 armv6 armv5 386 s390x; do
+            test -s "s-ui-linux-$arch.tar.gz"
+          done
+          shopt -s nullglob
+          ARCHIVES=(s-ui-linux-*.tar.gz)
+          [[ "${#ARCHIVES[@]}" -eq 7 ]]
+          LC_ALL=C sha256sum "${ARCHIVES[@]}" > SHA256SUMS
+          sha256sum --check --strict SHA256SUMS
+
+      - name: Recheck tag before publication
+        env:
+          RELEASE_VERSION: ${{ needs.build-frontend.outputs.version }}
+          SOURCE_COMMIT: ${{ github.sha }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          REF_JSON="$RUNNER_TEMP/sui-publish-ref.json"
+          REF_ERROR="$RUNNER_TEMP/sui-publish-ref.err"
+          if gh api "repos/$GH_REPO/git/ref/tags/$RELEASE_VERSION" > "$REF_JSON" 2> "$REF_ERROR"; then
+            TYPE=$(jq -r '.object.type' "$REF_JSON")
+            COMMIT=$(jq -r '.object.sha' "$REF_JSON")
+            for _ in {1..8}; do
+              [[ "$TYPE" == tag ]] || break
+              gh api "repos/$GH_REPO/git/tags/$COMMIT" > "$REF_JSON"
+              TYPE=$(jq -r '.object.type' "$REF_JSON")
+              COMMIT=$(jq -r '.object.sha' "$REF_JSON")
+            done
+            [[ "$TYPE" == commit && "$COMMIT" == "$SOURCE_COMMIT" ]] || {
+              echo 'Tag points to a different commit; refusing publication.' >&2
+              exit 1
+            }
+          elif grep -q 'HTTP 404' "$REF_ERROR"; then
+            # Create a source-pinned tag rather than publishing from a branch.
+            gh api --method POST "repos/$GH_REPO/git/refs" \
+              -f "ref=refs/tags/$RELEASE_VERSION" -f "sha=$SOURCE_COMMIT" > /dev/null
+          else
+            cat "$REF_ERROR" >&2
+            exit 1
+          fi
+
+      - name: Create or update Release for the verified source tag
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
+        with:
+          tag_name: ${{ needs.build-frontend.outputs.version }}
+          name: ${{ needs.build-frontend.outputs.version }}
+          target_commitish: ${{ github.sha }}
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: |
+            dist/s-ui-linux-*.tar.gz
+            dist/SHA256SUMS
