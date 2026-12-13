@@ -32,6 +32,11 @@ func (s *ClientService) getById(id string) (*[]model.Client, error) {
 		return nil, err
 	}
 
+	for n := range client {
+		if err := persistL2TPConfig(db, &client[n]); err != nil {
+			return nil, err
+		}
+	}
 	return &client, nil
 }
 
@@ -350,6 +355,9 @@ func (s *ClientService) UpdateClientsOnInboundAdd(tx *gorm.DB, initIds string, i
 		return err
 	}
 	for _, client := range clients {
+		if err := persistL2TPConfig(tx, &client); err != nil {
+			return err
+		}
 		// Add inbounds
 		var clientInbounds []uint
 		json.Unmarshal(client.Inbounds, &clientInbounds)
@@ -692,6 +700,9 @@ func (s *ClientService) ResetAllClientsTraffic() ([]uint, error) {
 }
 
 func setConfigIdentity(client *model.Client) error {
+	if _, err := ensureL2TPConfig(client); err != nil {
+		return err
+	}
 	if client.Name == "" || len(client.Config) < 2 {
 		return nil
 	}

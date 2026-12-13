@@ -244,6 +244,14 @@ func (s *ConfigService) startCoreLocked(bypassCooldown bool) error {
 	if corePtr.IsRunning() {
 		return nil
 	}
+	if corePtr.GetInstance() != nil {
+		if err := corePtr.HealthError(); err != nil {
+			logger.Error("core listener failed: ", err)
+		}
+		if err := corePtr.Stop(); err != nil {
+			return err
+		}
+	}
 	if !bypassCooldown && coolingDown() {
 		logger.Info("start core cooldown ", startCooldown/time.Second, " seconds")
 		return nil
@@ -305,7 +313,7 @@ func (s *ConfigService) restartCoreWithConfig(config json.RawMessage) error {
 		return nil
 	}
 
-	if corePtr.IsRunning() {
+	if corePtr.GetInstance() != nil {
 		if err := corePtr.Stop(); err != nil {
 			logger.Error("restart sing-box err (stop):", err.Error())
 			return err
@@ -336,7 +344,7 @@ func (s *ConfigService) SetMaintenance(enabled bool) error {
 		return err
 	}
 	if enabled {
-		if !corePtr.IsRunning() {
+		if corePtr.GetInstance() == nil {
 			return nil
 		}
 		logger.Warning("maintenance mode on: stopping core, clients cannot connect until it is turned off")
@@ -410,7 +418,7 @@ func (s *ConfigService) Save(obj string, act string, data json.RawMessage, initU
 			}()
 			return
 		}
-		// Try to start core if it is not running
+		// Try to start core if it is stopped or a listener failed.
 		if !corePtr.IsRunning() {
 			s.StartCore()
 		}

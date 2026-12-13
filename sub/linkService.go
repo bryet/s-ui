@@ -26,12 +26,19 @@ func (s *LinkService) GetLinks(linkJson *json.RawMessage, types string, clientIn
 		return nil
 	}
 	for _, link := range links {
+		if strings.HasPrefix(strings.ToLower(strings.TrimSpace(link.Uri)), "l2tp://") {
+			continue
+		}
 		switch link.Type {
 		case "external":
 			result = append(result, link.Uri)
 		case "sub":
 			subLinks := util.GetExternalLink(link.Uri)
-			result = append(result, strings.Split(subLinks, "\n")...)
+			for _, uri := range strings.Split(subLinks, "\n") {
+				if !strings.HasPrefix(strings.ToLower(strings.TrimSpace(uri)), "l2tp://") {
+					result = append(result, uri)
+				}
+			}
 		case "local":
 			if types == "all" {
 				result = append(result, s.addClientInfo(link.Uri, clientInfo))
@@ -66,10 +73,13 @@ func (s *LinkService) getExternalOutbounds(linkJson *json.RawMessage, forClash b
 	}
 
 	for _, link := range links {
+		if strings.HasPrefix(strings.ToLower(strings.TrimSpace(link.Uri)), "l2tp://") {
+			continue
+		}
 		switch link.Type {
 		case "external":
 			outbound, tag, err := parseOutbound(link.Uri, 0)
-			if err == nil && outbound != nil && len(tag) > 0 {
+			if err == nil && outbound != nil && len(tag) > 0 && (*outbound)["type"] != "l2tp" {
 				outbounds = append(outbounds, *outbound)
 				tags = append(tags, tag)
 			}
@@ -80,6 +90,9 @@ func (s *LinkService) getExternalOutbounds(linkJson *json.RawMessage, forClash b
 				continue
 			}
 			for _, outbound := range subOutbounds {
+				if outbound["type"] == "l2tp" {
+					continue
+				}
 				if tag, _ := outbound["tag"].(string); len(tag) > 0 {
 					outbounds = append(outbounds, outbound)
 					tags = append(tags, tag)

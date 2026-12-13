@@ -19,8 +19,9 @@ import (
 )
 
 type Counter struct {
-	read  *atomic.Int64
-	write *atomic.Int64
+	active int
+	read   *atomic.Int64
+	write  *atomic.Int64
 }
 
 // Session is one routed connection. The same counters it exposes are also
@@ -42,7 +43,8 @@ type Session struct {
 	Upload    *atomic.Int64
 	Download  *atomic.Int64
 
-	closer io.Closer
+	closer   io.Closer
+	released bool
 }
 
 // SessionInfo is the snapshot handed to the API; the live atomics stay inside.
@@ -89,9 +91,11 @@ func NewSessionTracker() *SessionTracker {
 func (t *SessionTracker) loadOrCreateCounter(obj map[string]Counter, name string) Counter {
 	counter, loaded := obj[name]
 	if loaded {
+		counter.active++
+		obj[name] = counter
 		return counter
 	}
-	counter = Counter{read: &atomic.Int64{}, write: &atomic.Int64{}}
+	counter = Counter{active: 1, read: &atomic.Int64{}, write: &atomic.Int64{}}
 	obj[name] = counter
 	return counter
 }
@@ -159,7 +163,22 @@ func (t *SessionTracker) newSession(metadata adapter.InboundContext, matchedRule
 func (t *SessionTracker) leave(session *Session) {
 	t.access.Lock()
 	defer t.access.Unlock()
+	if session.released {
+		return
+	}
+	session.released = true
 	delete(t.sessions, session.ID)
+	for _, entry := range []struct {
+		counters map[string]Counter
+		name     string
+	}{
+		{t.inbounds, session.Inbound}, {t.outbounds, session.Outbound}, {t.users, session.User},
+	} {
+		if counter, ok := entry.counters[entry.name]; ok {
+			counter.active--
+			entry.counters[entry.name] = counter
+		}
+	}
 }
 
 func (t *SessionTracker) RoutedConnection(ctx context.Context, conn net.Conn, metadata adapter.InboundContext, matchedRule adapter.Rule, matchOutbound adapter.Outbound) net.Conn {
@@ -210,12 +229,21 @@ func (t *SessionTracker) GetStats() *[]model.Stats {
 
 	for inbound, counter := range t.inbounds {
 		appendStat("inbound", inbound, counter.write.Swap(0), counter.read.Swap(0))
+		if counter.active == 0 {
+			delete(t.inbounds, inbound)
+		}
 	}
 	for outbound, counter := range t.outbounds {
 		appendStat("outbound", outbound, counter.write.Swap(0), counter.read.Swap(0))
+		if counter.active == 0 {
+			delete(t.outbounds, outbound)
+		}
 	}
 	for user, counter := range t.users {
 		appendStat("user", user, counter.write.Swap(0), counter.read.Swap(0))
+		if counter.active == 0 {
+			delete(t.users, user)
+		}
 	}
 	return &s
 }
@@ -314,9 +342,7 @@ type sessionConn struct {
 }
 
 func (c *sessionConn) Close() error {
-	c.closeOnce.Do(func() {
-		c.tracker.leave(c.session)
-	})
+	defer c.closeOnce.Do(func() { c.tracker.leave(c.session) })
 	return c.ExtendedConn.Close()
 }
 
@@ -340,9 +366,7 @@ type sessionPacketConn struct {
 }
 
 func (c *sessionPacketConn) Close() error {
-	c.closeOnce.Do(func() {
-		c.tracker.leave(c.session)
-	})
+	defer c.closeOnce.Do(func() { c.tracker.leave(c.session) })
 	return c.PacketConn.Close()
 }
 

@@ -2,6 +2,7 @@ package model
 
 import (
 	"encoding/json"
+	"fmt"
 )
 
 type Inbound struct {
@@ -24,6 +25,12 @@ func (i *Inbound) UnmarshalJSON(data []byte) error {
 	var raw map[string]interface{}
 	if err = json.Unmarshal(data, &raw); err != nil {
 		return err
+	}
+
+	if raw["type"] == "l2tp" {
+		if tls, exists := raw["tls"]; exists && tls != nil {
+			return fmt.Errorf("l2tp: TLS is not supported")
+		}
 	}
 
 	// Extract fixed fields and store the rest in Options

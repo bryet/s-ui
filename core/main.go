@@ -50,7 +50,26 @@ func (c *Core) GetInstance() *Box {
 func (c *Core) IsRunning() bool {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	return c.isRunning
+	return c.isRunning && c.instance != nil && healthError(c.instance) == nil
+}
+
+func healthError(box *Box) error {
+	for _, inb := range box.inbound.Inbounds() {
+		if health, ok := inb.(interface{ HealthError() error }); ok {
+			if err := health.HealthError(); err != nil {
+				return common.NewErrorf("inbound %s failed: %v", inb.Tag(), err)
+			}
+		}
+	}
+	return nil
+}
+func (c *Core) HealthError() error {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if c.instance == nil {
+		return nil
+	}
+	return healthError(c.instance)
 }
 
 // running returns the live box, or an error when the core is stopped. One
@@ -60,6 +79,9 @@ func (c *Core) running() (*Box, error) {
 	defer c.mu.RUnlock()
 	if !c.isRunning || c.instance == nil {
 		return nil, common.NewError("sing-box is not running")
+	}
+	if err := healthError(c.instance); err != nil {
+		return nil, err
 	}
 	return c.instance, nil
 }

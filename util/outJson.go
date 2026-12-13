@@ -10,6 +10,10 @@ import (
 
 // Fill Inbound's out_json
 func FillOutJson(i *model.Inbound, hostname string) error {
+	if i.Type == "l2tp" {
+		i.OutJson = json.RawMessage(`null`)
+		return nil
+	}
 	switch i.Type {
 	case "direct", "tun", "redirect", "tproxy":
 		return nil

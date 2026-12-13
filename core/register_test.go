@@ -4,6 +4,8 @@ import (
 	"slices"
 	"testing"
 
+	l2tp "github.com/alireza0/s-ui/core/protocol/l2tp"
+
 	C "github.com/sagernet/sing-box/constant"
 )
 
@@ -20,13 +22,17 @@ func assertRegistered(t *testing.T, registry string, got []string, expected ...s
 }
 
 func TestInboundRegistry(t *testing.T) {
+	opts, registered := InboundRegistry().CreateOptions("l2tp")
+	if _, typed := opts.(*l2tp.Options); !registered || !typed {
+		t.Fatalf("l2tp Options registration: %T", opts)
+	}
 	assertRegistered(t, "inbound", InboundRegistry().OptionTypes(),
 		// carried over from 1.13
 		C.TypeMixed, C.TypeSOCKS, C.TypeHTTP, C.TypeShadowsocks, C.TypeVMess,
 		C.TypeTrojan, C.TypeVLESS, C.TypeAnyTLS, C.TypeHysteria, C.TypeHysteria2,
 		C.TypeTUIC, C.TypeShadowTLS, C.TypeNaive, C.TypeTun, C.TypeDirect,
 		// new in 1.14
-		C.TypeSnell, C.TypeCloudflared,
+		C.TypeSnell, C.TypeCloudflared, "l2tp",
 	)
 }
 

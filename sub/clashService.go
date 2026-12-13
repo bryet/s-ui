@@ -119,7 +119,7 @@ func (s *ClashService) ConvertToClashMeta(outbounds *[]map[string]interface{}, b
 	for _, obMap := range *outbounds {
 
 		t, _ := obMap["type"].(string)
-		if t == "selector" || t == "urltest" || t == "direct" {
+		if t == "l2tp" || t == "selector" || t == "urltest" || t == "direct" {
 			continue
 		}
 		// Clash has no hysteria realm, and without it there is no address to
