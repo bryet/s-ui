@@ -30,7 +30,7 @@ Please include:
 
 ## Scope
 
-In scope: the s-ui panel, its API, the subscription server, and the installer and scripts in this repository, together with the [s-ui-frontend](https://github.com/alireza0/s-ui-frontend) submodule.
+In scope: the s-ui panel, its API, the subscription server, and the installer and scripts in this repository, together with the frontend sources in [`frontend/`](frontend/).
 
 Out of scope:
 

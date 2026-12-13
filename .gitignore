@@ -10,8 +10,8 @@ main
 tmp
 .sync*
 *.tar.gz
-# Frontend sources and tests must remain eligible for version control.
-# If frontend is a tracked submodule, commit its changes in that repository.
+# Frontend is a regular source directory tracked by this repository.
+# Ignore only its dependencies, build outputs, and local reports.
 /frontend/node_modules/
 /frontend/dist/
 /frontend_dist/

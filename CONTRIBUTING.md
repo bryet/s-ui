@@ -26,19 +26,18 @@ Please be respectful and constructive when interacting with maintainers and othe
 ### Prerequisites
 
 - **Go**: 1.25 or later (see `go.mod` for the exact version).
-- **Git**: For cloning and submodules.
+- **Git**: For cloning this repository.
 - **C compiler**: Required for CGO (e.g. `gcc`, `musl-dev` on Alpine).
 - **Node.js** (optional): Only if you plan to work on or rebuild the frontend. The repo can be run with pre-built frontend assets.
 
-### Clone and Submodules
+### Clone
 
 ```bash
 git clone https://github.com/alireza0/s-ui
 cd s-ui
-git submodule update --init --recursive
 ```
 
-The **frontend** lives in a submodule. If you only work on the backend, you can use the existing `web/html` contents or build the frontend once (see below).
+The **frontend** is a regular directory tracked in this repository. A normal clone includes its sources; no separate frontend repository or submodule setup is required. Build it once to populate `web/html` (see below).
 
 ### Backend-Only Development (quickest)
 
@@ -61,7 +60,7 @@ The **frontend** lives in a submodule. If you only work on the backend, you can 
 
 ### Full Stack (Backend + Frontend)
 
-1. **Frontend** (separate repo in submodule):
+1. **Frontend** (the `frontend/` directory in this repository):
 
    ```bash
    cd frontend
@@ -118,7 +117,6 @@ documents the per-platform deltas (Windows and Docker swap `with_musl` for `with
 ```bash
 git clone https://github.com/alireza0/s-ui
 cd s-ui
-git submodule update --init --recursive
 docker build -t s-ui .
 # or: docker compose up -d
 ```
