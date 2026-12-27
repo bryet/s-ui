@@ -299,3 +299,75 @@ func TestPeriodicResetReenablesAndAnnounces(t *testing.T) {
 		t.Errorf("LastUpdate = %d, want %d so the panel reloads", LastUpdate, now)
 	}
 }
+
+func TestDepleteClientsCommitFailure(t *testing.T) {
+	db := statsTestDB(t)
+	c := createClient(t, db, &model.Client{
+		Name: "expired", Enable: true, Expiry: 1, Inbounds: json.RawMessage("[7]"),
+	})
+	failCommit(t, db, "INSERT ON changes")
+	old := LastUpdate
+	t.Cleanup(func() { LastUpdate = old })
+	LastUpdate = 0
+	s := &ClientService{}
+	ids, err := s.DepleteClients()
+	if err == nil || len(ids) != 0 || LastUpdate != 0 {
+		t.Errorf("failed commit: ids=%v updated=%d err=%v", ids, LastUpdate, err)
+	}
+	if !reload(t, db, c.Id).Enable {
+		t.Fatal("failed commit disabled client")
+	}
+	if err := db.Exec("DROP TRIGGER fail_commit").Error; err != nil {
+		t.Fatal(err)
+	}
+	ids, err = s.DepleteClients()
+	if err != nil || len(ids) != 1 || ids[0] != 7 || LastUpdate == 0 || reload(t, db, c.Id).Enable {
+		t.Fatalf("retry: ids=%v updated=%d err=%v", ids, LastUpdate, err)
+	}
+}
+
+func TestPeriodicResetLargeBatch(t *testing.T) {
+	db := clientTestDB(t)
+	if err := db.Exec(`WITH RECURSIVE seq(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM seq WHERE i<2000)
+	INSERT INTO clients (name,enable,auto_reset,delay_start,reset_days,next_reset,up,down,total_up,total_down)
+	SELECT 'client-'||i,1,1,0,30,1,5,7,11,13 FROM seq`).Error; err != nil {
+		t.Fatal(err)
+	}
+	if _, err := (&ClientService{}).ResetClients(db, 1000); err != nil {
+		t.Fatal(err)
+	}
+	var clients, changes int64
+	if err := db.Model(model.Client{}).Where("up=0 AND down=0 AND total_up=16 AND total_down=20 AND next_reset>1000").Count(&clients).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Model(model.Changes{}).Count(&changes).Error; err != nil {
+		t.Fatal(err)
+	}
+	if clients != 2000 || changes != clients {
+		t.Fatalf("reset %d clients, %d audit records", clients, changes)
+	}
+}
+
+func TestScheduledResetRejectsStaleBoundary(t *testing.T) {
+	db := clientTestDB(t)
+	c := createClient(t, db, &model.Client{Name: "shared", Enable: true, Up: 33})
+	if err := db.Create(&model.Setting{Key: "globalReset", Value: "@weekly"}).Error; err != nil {
+		t.Fatal(err)
+	}
+	s := &ClientService{}
+	if _, err := s.ApplyGlobalReset("@weekly", 0, 100); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.ApplyGlobalReset("@daily", 100, 200); err == nil {
+		t.Fatal("stale schedule was applied")
+	}
+	if _, err := s.ApplyGlobalReset("@weekly", 99, 200); err == nil {
+		t.Fatal("stale boundary was applied")
+	}
+	if got := reload(t, db, c.Id); got.Up != 33 {
+		t.Fatal("arming or stale poll cleared traffic")
+	}
+	if next, err := (&SettingService{}).GetGlobalResetLast(); err != nil || next != 100 {
+		t.Fatalf("next=%d error=%v", next, err)
+	}
+}

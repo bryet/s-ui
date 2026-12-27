@@ -9,10 +9,8 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 
 	"github.com/alireza0/s-ui/cmd/migration"
@@ -113,24 +111,10 @@ func BackupFrom(path, exclude string) ([]byte, error) {
 	return os.ReadFile(dbPath)
 }
 
-// ImportDB replaces the live database with the upload and restarts the app.
-// It returns the TLS settings it had to clear because this server cannot load
-// the certificate they point at (see clearUnusableTLS).
-func ImportDB(file multipart.File) ([]string, error) {
-	cleared, err := importDB(file)
-	if err != nil {
-		return nil, err
-	}
-
-	// Restart app
-	if err = SendSighup(); err != nil {
-		return cleared, common.NewErrorf("Error restarting app: %v", err)
-	}
-
-	return cleared, nil
-}
-
-func importDB(file multipart.File) ([]string, error) {
+// ImportDB replaces the live database with the upload. The application must
+// exclude other work until restart. beforeReplace runs after validation so
+// even the last traffic samples can be committed to the fallback database.
+func ImportDB(file multipart.File, beforeReplace func() error) ([]string, error) {
 	if !backupMu.TryLock() {
 		return nil, common.NewError("a database backup or restore is already running")
 	}
@@ -183,6 +167,12 @@ func importDB(file multipart.File) ([]string, error) {
 	cleared, err := clearUnusableTLS(tempPath)
 	if err != nil {
 		return nil, err
+	}
+
+	if beforeReplace != nil {
+		if err := beforeReplace(); err != nil {
+			return nil, err
+		}
 	}
 
 	// TRUNCATE can report a busy reader in its result row without a SQL
@@ -378,26 +368,4 @@ func IsSQLiteDB(file io.Reader) (bool, error) {
 		return false, err
 	}
 	return bytes.Equal(buf, signature), nil
-}
-
-func SendSighup() error {
-	// Get the current process
-	process, err := os.FindProcess(os.Getpid())
-	if err != nil {
-		return err
-	}
-
-	// Send SIGHUP to the current process
-	go func() {
-		time.Sleep(3 * time.Second)
-		if runtime.GOOS == "windows" {
-			err = process.Kill()
-		} else {
-			err = process.Signal(syscall.SIGHUP)
-		}
-		if err != nil {
-			logger.Error("send signal SIGHUP failed:", err)
-		}
-	}()
-	return nil
 }

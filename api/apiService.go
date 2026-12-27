@@ -8,6 +8,7 @@ import (
 
 	"github.com/alireza0/s-ui/database"
 	"github.com/alireza0/s-ui/logger"
+	"github.com/alireza0/s-ui/middleware"
 	"github.com/alireza0/s-ui/service"
 	"github.com/alireza0/s-ui/util"
 	"github.com/alireza0/s-ui/util/common"
@@ -429,7 +430,7 @@ func (a *ApiService) ImportDb(c *gin.Context) {
 	before, beforeErr := a.panelAddress()
 	// clearedTls names the cert/key settings the import emptied because this
 	// server cannot load them; the panel comes back on HTTP for those.
-	cleared, err := database.ImportDB(file)
+	cleared, err := middleware.Operation(c).Restore(file)
 	if err != nil {
 		jsonMsg(c, "", err)
 		return
@@ -437,9 +438,6 @@ func (a *ApiService) ImportDb(c *gin.Context) {
 	if cleared == nil {
 		cleared = []string{}
 	}
-	// Every open page now holds data the restore replaced: make their next
-	// poll fetch it all again. The restart keeps this process (#1374).
-	service.LastUpdate = time.Now().Unix()
 	result := gin.H{"clearedTls": cleared}
 	// The backup brings its own port, path, domain and certificates, so after
 	// the restart the panel may answer somewhere else. Say where, so the page

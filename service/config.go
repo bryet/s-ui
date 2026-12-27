@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/alireza0/s-ui/core"
@@ -20,7 +21,8 @@ var (
 	// Serialises whole start/stop/restart/maintenance sequences, not just a
 	// flag: corePtr.IsRunning() is false for the seconds a start takes.
 	// Outer lock; core.Core.mu is the inner one.
-	lifecycleMu sync.Mutex
+	lifecycleMu    sync.Mutex
+	configRestarts sync.WaitGroup
 
 	failMu            sync.Mutex
 	lastStartFailTime time.Time
@@ -408,7 +410,7 @@ func (s *ConfigService) Save(obj string, act string, data json.RawMessage, initU
 			err = common.NewErrorf("failed to commit config save: %v", cErr)
 			return
 		}
-		LastUpdate = time.Now().Unix()
+		atomic.StoreInt64(&LastUpdate, time.Now().Unix())
 		if serialized {
 			if corePtr == nil || !corePtr.IsRunning() || s.inMaintenance() {
 				return
@@ -426,14 +428,14 @@ func (s *ConfigService) Save(obj string, act string, data json.RawMessage, initU
 		if restartAfterCommit {
 			// Detached: a restart takes seconds and this is an HTTP handler.
 			// The recover is required -- a panic here is outside gin's reach.
-			go func() {
+			configRestarts.Go(func() {
 				defer func() {
 					if r := recover(); r != nil {
 						logger.Error("panic while restarting core with new config: ", r)
 					}
 				}()
 				_ = s.restartCoreWithConfig()
-			}()
+			})
 			return
 		}
 		// Try to start core if it is not running
@@ -512,15 +514,14 @@ func (s *ConfigService) CheckChanges(lu string) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	if LastUpdate == 0 {
+	if atomic.CompareAndSwapInt64(&LastUpdate, 0, time.Now().Unix()) {
 		// The first poll since this process started. Its page was loaded from
 		// an earlier process, whose data may since have been replaced -- by a
 		// restore, say, whose changes log says nothing newer than the page
 		// (#1374) -- so every page reloads once.
-		LastUpdate = time.Now().Unix()
 		return true, nil
 	}
-	return LastUpdate > intLu, nil
+	return atomic.LoadInt64(&LastUpdate) > intLu, nil
 }
 
 func (s *ConfigService) GetChanges(actor string, chngKey string, count string) []model.Changes {

@@ -235,8 +235,7 @@ async function followRestart(result: ImportResult | null) {
     : window.location.href
 
   restoreState.value = 'restarting'
-  // The server restarts three seconds after it answers; probing earlier would
-  // only find the old process still up.
+  // Allow time for the restarted panel to bind its new listener.
   await sleep(4000)
   if (new URL(panelTarget.value).origin === window.location.origin) {
     if (!await waitForPanel(panelTarget.value)) {

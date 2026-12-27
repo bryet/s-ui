@@ -134,7 +134,7 @@ func TestImportClearsCertificatesThisServerCannotLoad(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			cleared, err := importDB(uploadFile{bytes.NewReader(backup)})
+			cleared, err := ImportDB(uploadFile{bytes.NewReader(backup)}, nil)
 			if err != nil {
 				t.Fatalf("import: %v", err)
 			}
@@ -206,7 +206,7 @@ func TestRestoreKeepsHeadersAndRules(t *testing.T) {
 	if err := db.Exec("DELETE FROM settings WHERE key <> 'version'").Error; err != nil {
 		t.Fatal(err)
 	}
-	if _, err := importDB(uploadFile{bytes.NewReader(backup)}); err != nil {
+	if _, err := ImportDB(uploadFile{bytes.NewReader(backup)}, nil); err != nil {
 		t.Fatalf("import: %v", err)
 	}
 
@@ -239,7 +239,7 @@ func TestRestoreKeepsDistinctFallbacksAndUnrelatedFiles(t *testing.T) {
 		if err := db.Create(&model.Setting{Key: "marker", Value: marker}).Error; err != nil {
 			t.Fatal(err)
 		}
-		if _, err := importDB(uploadFile{bytes.NewReader(data)}); err != nil {
+		if _, err := ImportDB(uploadFile{bytes.NewReader(data)}, nil); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -299,7 +299,7 @@ func TestRestoreStopsOnBusyCheckpoint(t *testing.T) {
 	if err := db.Create(&model.Setting{Key: "marker", Value: "pending"}).Error; err != nil {
 		t.Fatal(err)
 	}
-	if _, err := importDB(uploadFile{bytes.NewReader(data)}); err == nil {
+	if _, err := ImportDB(uploadFile{bytes.NewReader(data)}, nil); err == nil {
 		t.Fatal("restore proceeded during a busy checkpoint")
 	}
 	if got := settingValues(t, "marker")["marker"]; got != "pending" {

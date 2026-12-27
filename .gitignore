@@ -4,6 +4,8 @@ release/
 backup/
 bin/
 db/
+.agents
+.aws
 sui
 web/html
 main

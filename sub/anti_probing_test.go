@@ -41,7 +41,7 @@ func antiProbingDB(t *testing.T) {
 // same engine sub.Server.Start serves.
 func antiProbingSubEngine(t *testing.T) (*gin.Engine, string) {
 	t.Helper()
-	engine, err := NewServer().initRouter()
+	engine, err := NewServer().initRouter(service.NewRuntime(false, 1))
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -28,20 +28,18 @@ func runApp() {
 	// Trap shutdown signals
 	signal.Notify(sigCh, syscall.SIGHUP, syscall.SIGTERM)
 	for {
-		sig := <-sigCh
-
-		switch sig {
-		case syscall.SIGHUP:
-			if err := app.RestartApp(); err != nil {
-				// Exit like a failed first start does, so the service manager
-				// reports the failure and its log carries the reason, instead
-				// of a process that runs without its web server.
+		select {
+		case sig := <-sigCh:
+			if sig != syscall.SIGHUP {
 				app.Stop()
-				log.Fatal("restart failed: ", err)
+				return
 			}
-		default:
+		case <-app.Restored():
+			// Stop waits for the import response before tearing down HTTP.
+		}
+		if err := app.RestartApp(); err != nil {
 			app.Stop()
-			return
+			log.Fatal("restart failed: ", err)
 		}
 	}
 }

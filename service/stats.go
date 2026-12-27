@@ -21,7 +21,7 @@ type onlines struct {
 }
 
 var (
-	// Guards both values below: SaveStats runs on the ten-second cron while
+	// SaveStats runs on the ten-second cron while
 	// GetOnlines is read from a gin handler.
 	statsMu         sync.Mutex
 	onlineResources = &onlines{}
@@ -29,6 +29,7 @@ var (
 	// Traffic drained from the core that has not reached the database yet.
 	// GetStats is destructive (it Swap(0)s every counter), so without this a
 	// single SQLITE_BUSY loses the whole ten-second window for every user.
+	saveStatsMu  sync.Mutex
 	pendingStats []model.Stats
 )
 
@@ -47,45 +48,33 @@ func (s *StatsService) SaveStats(enableTraffic bool, bucketSeconds int64) error 
 	if st == nil {
 		return nil
 	}
-	drained := st.GetStats()
+	return saveStats(database.GetDB(), *st.GetStats(), enableTraffic, bucketSeconds)
+}
 
-	statsMu.Lock()
-	// Anything a previous cycle could not commit goes in ahead of this one,
-	// folded so a run of failed cycles cannot grow it without bound (#1294).
-	batch := mergeStats(append(pendingStats, (*drained)...))
-	pendingStats = nil
+func saveStats(db *gorm.DB, drained []model.Stats, enableTraffic bool, bucketSeconds int64) error {
+	// Serialize retries, but keep the online snapshot readable while SQLite
+	// waits for its write lock. Keep the batch even if a callback panics.
+	saveStatsMu.Lock()
+	defer saveStatsMu.Unlock()
+	pendingStats = mergeStats(append(pendingStats, drained...))
 	online := &onlines{}
-	statsMu.Unlock()
-
-	if len(batch) == 0 {
-		statsMu.Lock()
-		onlineResources = online
-		statsMu.Unlock()
-		return nil
+	if len(pendingStats) > 0 {
+		err := db.Transaction(func(tx *gorm.DB) error {
+			return writeStats(tx, pendingStats, online, enableTraffic, bucketSeconds)
+		})
+		if err != nil {
+			return err
+		}
+		pendingStats = nil
 	}
 
-	var err error
-	db := database.GetDB()
-	tx := db.Begin()
-	defer func() {
-		if err == nil {
-			if cErr := tx.Commit().Error; cErr != nil {
-				err = cErr
-			}
-		} else {
-			tx.Rollback()
-		}
-		statsMu.Lock()
-		if err != nil {
-			// Hold the drained traffic for the next cycle rather than dropping
-			// it on the floor.
-			pendingStats = batch
-		} else {
-			onlineResources = online
-		}
-		statsMu.Unlock()
-	}()
+	statsMu.Lock()
+	onlineResources = online
+	statsMu.Unlock()
+	return nil
+}
 
+func writeStats(tx *gorm.DB, batch []model.Stats, online *onlines, enableTraffic bool, bucketSeconds int64) error {
 	now := time.Now().Unix()
 
 	// Aggregate per-resource so each active inbound/outbound/user is reported
@@ -130,8 +119,7 @@ func (s *StatsService) SaveStats(enableTraffic bool, bucketSeconds int64) error 
 		if t.down > 0 {
 			update["down"] = gorm.Expr("down + ?", t.down)
 		}
-		err = tx.Model(model.Client{}).Where("name = ?", name).Updates(update).Error
-		if err != nil {
+		if err := tx.Model(model.Client{}).Where("name = ?", name).Updates(update).Error; err != nil {
 			return err
 		}
 	}
@@ -147,13 +135,15 @@ func (s *StatsService) SaveStats(enableTraffic bool, bucketSeconds int64) error 
 	}
 	bucket := now - (now % bucketSeconds)
 	for i := range batch {
+		// GORM populates IDs before COMMIT. A rolled-back ID may have
+		// since been claimed by another row.
+		batch[i].Id = 0
 		batch[i].DateTime = bucket
 	}
-	err = tx.Clauses(clause.OnConflict{
+	return tx.Clauses(clause.OnConflict{
 		Columns:   []clause.Column{{Name: "resource"}, {Name: "tag"}, {Name: "date_time"}, {Name: "direction"}},
 		DoUpdates: clause.Assignments(map[string]interface{}{"traffic": gorm.Expr("stats.traffic + excluded.traffic")}),
 	}).CreateInBatches(&batch, statsInsertBatch).Error
-	return err
 }
 
 // Rows per INSERT, well under SQLite's 32766 bound variables at 5 per row, so

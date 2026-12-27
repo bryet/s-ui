@@ -46,7 +46,7 @@ func NewServer() *Server {
 	}
 }
 
-func (s *Server) initRouter() (*gin.Engine, error) {
+func (s *Server) initRouter(run *service.Runtime) (*gin.Engine, error) {
 	if config.IsDebug() {
 		gin.SetMode(gin.DebugMode)
 	} else {
@@ -56,6 +56,7 @@ func (s *Server) initRouter() (*gin.Engine, error) {
 	}
 
 	engine := gin.Default()
+	engine.Use(middleware.Runtime(run))
 
 	// gin trusts every proxy by default, so any client could set
 	// X-Forwarded-For and forge the address written to the login log and the
@@ -179,7 +180,7 @@ func (s *Server) initRouter() (*gin.Engine, error) {
 	return engine, nil
 }
 
-func (s *Server) Start() (err error) {
+func (s *Server) Start(run *service.Runtime) (err error) {
 	//This is an anonymous function, no function name
 	defer func() {
 		if err != nil {
@@ -187,7 +188,7 @@ func (s *Server) Start() (err error) {
 		}
 	}()
 
-	engine, err := s.initRouter()
+	engine, err := s.initRouter(run)
 	if err != nil {
 		return err
 	}
@@ -256,9 +257,7 @@ func (s *Server) Start() (err error) {
 		IdleTimeout:       2 * time.Minute,
 	}
 
-	go func() {
-		s.httpServer.Serve(listener)
-	}()
+	go s.httpServer.Serve(listener)
 
 	return nil
 }

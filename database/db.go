@@ -6,6 +6,7 @@ import (
 	"os"
 	"path"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/alireza0/s-ui/config"
@@ -16,6 +17,9 @@ import (
 	"gorm.io/gorm/logger"
 )
 
+// Protect publication during open, migration and fallback reopen. Callers
+// holding an old handle still need to finish before the pool is closed.
+var dbMu sync.RWMutex
 var db *gorm.DB
 
 func initUser() error {
@@ -35,6 +39,12 @@ func initUser() error {
 }
 
 func OpenDB(dbPath string) error {
+	dbMu.Lock()
+	defer dbMu.Unlock()
+	return openDB(dbPath)
+}
+
+func openDB(dbPath string) error {
 	dir := path.Dir(dbPath)
 	// 0700, not the old 01740: that 01000 bit is not Go's sticky bit
 	// (os.ModeSticky is 1<<24) and was dropped, leaving 0740. MkdirAll is a
@@ -100,7 +110,9 @@ func OpenDB(dbPath string) error {
 }
 
 func InitDB(dbPath string) error {
-	err := OpenDB(dbPath)
+	dbMu.Lock()
+	defer dbMu.Unlock()
+	err := openDB(dbPath)
 	if err != nil {
 		return err
 	}
@@ -164,6 +176,8 @@ func dedupStats() error {
 }
 
 func GetDB() *gorm.DB {
+	dbMu.RLock()
+	defer dbMu.RUnlock()
 	return db
 }
 

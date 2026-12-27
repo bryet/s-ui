@@ -23,6 +23,7 @@ type APP struct {
 	cronJob       *cronjob.CronJob
 	logger        *logging.Logger
 	core          *core.Core
+	run           *service.Runtime
 }
 
 func NewApp() *APP {
@@ -43,10 +44,6 @@ func (a *APP) Init() error {
 	a.SettingService.GetAllSetting()
 
 	a.core = core.NewCore()
-
-	a.cronJob = cronjob.NewCronJob()
-	a.webServer = web.NewServer()
-	a.subServer = sub.NewServer()
 
 	a.configService = service.NewConfigService(a.core)
 
@@ -76,17 +73,24 @@ func (a *APP) Start() error {
 		return err
 	}
 
-	err = a.cronJob.Start(loc, trafficAge, statsBucketSeconds)
+	a.run = service.NewRuntime(trafficAge > 0, statsBucketSeconds)
+	// A restore must also wait for the initial core start to finish.
+	startup := a.run.Begin()
+	defer startup.End()
+	a.cronJob = cronjob.NewCronJob()
+	a.webServer = web.NewServer()
+	a.subServer = sub.NewServer()
+	err = a.cronJob.Start(a.run, loc, trafficAge, statsBucketSeconds)
 	if err != nil {
 		return err
 	}
 
-	err = a.webServer.Start()
+	err = a.webServer.Start(a.run)
 	if err != nil {
 		return err
 	}
 
-	err = a.subServer.Start()
+	err = a.subServer.Start(a.run)
 	if err != nil {
 		return err
 	}
@@ -105,7 +109,15 @@ func (a *APP) Start() error {
 	return nil
 }
 
+func (a *APP) Restored() <-chan struct{} {
+	return a.run.Restored()
+}
+
 func (a *APP) Stop() {
+	if a.run == nil {
+		return
+	}
+	a.run.Stop()
 	a.cronJob.Stop()
 	err := a.subServer.Stop()
 	if err != nil {
@@ -115,10 +127,7 @@ func (a *APP) Stop() {
 	if err != nil {
 		logger.Warning("stop Web Server err:", err)
 	}
-	err = a.configService.StopCore()
-	if err != nil {
-		logger.Warning("stop Core err:", err)
-	}
+	a.run = nil
 }
 
 func (a *APP) initLog() {

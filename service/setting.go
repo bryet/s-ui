@@ -472,6 +472,37 @@ func (s *SettingService) SetGlobalResetLast(value int64) error {
 	return s.setString("globalResetLast", strconv.FormatInt(value, 10))
 }
 
+type resetSchedule struct {
+	spec           string
+	previous, next int64
+}
+
+// The settings form can change the schedule between the cron poll and this
+// transaction. An old tick must not overwrite a new schedule's boundary.
+func (schedule resetSchedule) advance(tx *gorm.DB) error {
+	var spec, last model.Setting
+	if err := tx.Where("key = ?", "globalReset").Limit(1).Find(&spec).Error; err != nil {
+		return err
+	}
+	if err := tx.Where("key = ?", "globalResetLast").Limit(1).Find(&last).Error; err != nil {
+		return err
+	}
+	var current int64
+	if last.Id != 0 {
+		v, err := strconv.ParseInt(last.Value, 10, 64)
+		if err != nil {
+			return err
+		}
+		current = v
+	}
+	if spec.Value != schedule.spec || current != schedule.previous {
+		return errors.New("global reset schedule changed during poll")
+	}
+	last.Key = "globalResetLast"
+	last.Value = strconv.FormatInt(schedule.next, 10)
+	return tx.Save(&last).Error
+}
+
 func (s *SettingService) GetFinalSubURI(host string) (string, error) {
 	allSetting, err := s.GetAllSetting()
 	if err != nil {

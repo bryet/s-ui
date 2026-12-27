@@ -17,7 +17,7 @@ func NewCronJob() *CronJob {
 	return &CronJob{}
 }
 
-func (c *CronJob) Start(loc *time.Location, trafficAge int, statsBucketSeconds int64) error {
+func (c *CronJob) Start(run *service.Runtime, loc *time.Location, trafficAge int, statsBucketSeconds int64) error {
 	// Recover: robfig/cron does not recover panics by default, and gin only
 	// covers the HTTP side. SkipIfStillRunning: the stats job fires every 10s,
 	// can block that long on the write lock, and overlapping runs each drain
@@ -25,10 +25,7 @@ func (c *CronJob) Start(loc *time.Location, trafficAge int, statsBucketSeconds i
 	c.cron = cron.New(
 		cron.WithLocation(loc),
 		cron.WithParser(service.CronParser),
-		cron.WithChain(
-			cron.Recover(cron.DefaultLogger),
-			cron.SkipIfStillRunning(cron.DefaultLogger),
-		),
+		cron.WithChain(jobWrapper(run)),
 	)
 
 	// Registered before Start, not from a goroutine racing it.
@@ -59,8 +56,27 @@ func (c *CronJob) Start(loc *time.Location, trafficAge int, statsBucketSeconds i
 	return nil
 }
 
+func jobWrapper(run *service.Runtime) cron.JobWrapper {
+	// Recover inside SkipIfStillRunning so a panic cannot permanently
+	// consume the job's single execution slot.
+	return cron.NewChain(
+		cron.SkipIfStillRunning(cron.DefaultLogger),
+		cron.Recover(cron.DefaultLogger),
+		func(job cron.Job) cron.Job {
+			return cron.FuncJob(func() {
+				op := run.Begin()
+				if op == nil {
+					return
+				}
+				defer op.End()
+				job.Run()
+			})
+		},
+	).Then
+}
+
 func (c *CronJob) Stop() {
 	if c.cron != nil {
-		c.cron.Stop()
+		<-c.cron.Stop().Done()
 	}
 }

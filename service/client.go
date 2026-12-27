@@ -3,7 +3,9 @@ package service
 import (
 	"bytes"
 	"encoding/json"
+	"slices"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/alireza0/s-ui/database"
@@ -487,73 +489,74 @@ func (s *ClientService) UpdateLinksByInboundChange(tx *gorm.DB, inbounds *[]mode
 	return nil
 }
 
+// Keep bulk saves and their audit rows below SQLite's parameter limit.
+const clientBatchSize = 500
+
 func (s *ClientService) DepleteClients() ([]uint, error) {
-	var err error
-	var clients []model.Client
-	var changes []model.Changes
-	var users []string
-	var inboundIds []uint
-
-	dt := time.Now().Unix()
 	db := database.GetDB()
-
-	tx := db.Begin()
-	defer func() {
-		if err == nil {
-			tx.Commit()
-			if err1 := db.Exec("PRAGMA wal_checkpoint(FULL)").Error; err1 != nil {
-				logger.Error("Error checkpointing WAL: ", err1.Error())
-			}
-		} else {
-			tx.Rollback()
-		}
-	}()
-
-	// Reset clients
-	inboundIds, err = s.ResetClients(tx, dt)
+	ids, err := updateClients(db, time.Now().Unix(), true)
 	if err != nil {
 		return nil, err
 	}
+	if err := db.Exec("PRAGMA wal_checkpoint(FULL)").Error; err != nil {
+		logger.Error("Error checkpointing WAL: ", err.Error())
+	}
+	return ids, nil
+}
 
-	// Deplete clients
-	err = tx.Model(model.Client{}).Where("enable = true AND ((volume >0 AND up+down > volume) OR (expiry > 0 AND expiry < ?))", dt).Scan(&clients).Error
+func (s *ClientService) ResetClients(db *gorm.DB, dt int64) ([]uint, error) {
+	return updateClients(db, dt, false)
+}
+
+// Reset before checking expiry. Only announce changes and refresh live users
+// once both operations and their audit records have committed.
+func updateClients(db *gorm.DB, dt int64, deplete bool) ([]uint, error) {
+	var inboundIds []uint
+	var changed bool
+	err := db.Transaction(func(tx *gorm.DB) error {
+		var err error
+		inboundIds, changed, err = resetClients(tx, dt)
+		if err != nil || !deplete {
+			return err
+		}
+
+		const depleted = "enable = true AND ((volume > 0 AND up+down > volume) OR (expiry > 0 AND expiry < ?))"
+		var clients []model.Client
+		if err := tx.Select("name", "inbounds").Where(depleted, dt).Find(&clients).Error; err != nil {
+			return err
+		}
+		if len(clients) == 0 {
+			return nil
+		}
+		changes := make([]model.Changes, 0, len(clients))
+		for _, client := range clients {
+			var ids []uint
+			json.Unmarshal(client.Inbounds, &ids)
+			inboundIds = common.UnionUintArray(inboundIds, ids)
+			changes = append(changes, model.Changes{
+				DateTime: dt,
+				Actor:    "DepleteJob",
+				Key:      "clients",
+				Action:   "disable",
+				Obj:      clientNameJSON(client.Name),
+			})
+		}
+		if err := tx.Model(model.Client{}).Where(depleted, dt).Update("enable", false).Error; err != nil {
+			return err
+		}
+		changed = true
+		return tx.CreateInBatches(&changes, clientBatchSize).Error
+	})
 	if err != nil {
 		return nil, err
 	}
-
-	for _, client := range clients {
-		logger.Debug("Client ", client.Name, " is going to be disabled")
-		users = append(users, client.Name)
-		var userInbounds []uint
-		json.Unmarshal(client.Inbounds, &userInbounds)
-		// Find changed inbounds
-		inboundIds = common.UnionUintArray(inboundIds, userInbounds)
-		changes = append(changes, model.Changes{
-			DateTime: dt,
-			Actor:    "DepleteJob",
-			Key:      "clients",
-			Action:   "disable",
-			Obj:      clientNameJSON(client.Name),
-		})
+	if changed {
+		atomic.StoreInt64(&LastUpdate, dt)
 	}
-
-	// Save changes
-	if len(changes) > 0 {
-		err = tx.Model(model.Client{}).Where("enable = true AND ((volume >0 AND up+down > volume) OR (expiry > 0 AND expiry < ?))", dt).Update("enable", false).Error
-		if err != nil {
-			return nil, err
-		}
-		err = tx.Model(model.Changes{}).Create(&changes).Error
-		if err != nil {
-			return nil, err
-		}
-		LastUpdate = dt
-	}
-
 	return inboundIds, nil
 }
 
-func (s *ClientService) ResetClients(tx *gorm.DB, dt int64) ([]uint, error) {
+func resetClients(tx *gorm.DB, dt int64) ([]uint, bool, error) {
 	var err error
 	var resetClients, allClients []*model.Client
 	var changes []model.Changes
@@ -562,7 +565,7 @@ func (s *ClientService) ResetClients(tx *gorm.DB, dt int64) ([]uint, error) {
 	err = tx.Model(model.Client{}).
 		Where("enable = true AND delay_start = true AND auto_reset = false AND (Up + Down) > 0").Find(&resetClients).Error
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	for _, client := range resetClients {
 		client.Expiry = dt + (int64(client.ResetDays) * 86400)
@@ -581,7 +584,7 @@ func (s *ClientService) ResetClients(tx *gorm.DB, dt int64) ([]uint, error) {
 	err = tx.Model(model.Client{}).
 		Where("enable = true AND delay_start = true AND auto_reset = true AND (Up + Down) > 0").Find(&resetClients).Error
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	for _, client := range resetClients {
 		client.NextReset = dt + (int64(client.ResetDays) * 86400)
@@ -601,7 +604,7 @@ func (s *ClientService) ResetClients(tx *gorm.DB, dt int64) ([]uint, error) {
 	err = tx.Model(model.Client{}).
 		Where("delay_start = false AND auto_reset = true AND reset_days > 0 AND next_reset < ?", dt).Find(&resetClients).Error
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	for _, client := range resetClients {
 		client.NextReset = dt + (int64(client.ResetDays) * 86400)
@@ -626,22 +629,20 @@ func (s *ClientService) ResetClients(tx *gorm.DB, dt int64) ([]uint, error) {
 	allClients = append(allClients, resetClients...)
 
 	// Save clients
-	if len(allClients) > 0 {
-		err = tx.Save(allClients).Error
-		if err != nil {
-			return nil, err
+	for batch := range slices.Chunk(allClients, clientBatchSize) {
+		if err := tx.Save(batch).Error; err != nil {
+			return nil, false, err
 		}
 	}
 
 	// Save changes
 	if len(changes) > 0 {
-		err = tx.Model(model.Changes{}).Create(&changes).Error
+		err = tx.CreateInBatches(&changes, clientBatchSize).Error
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
-		LastUpdate = dt
 	}
-	return inboundIds, nil
+	return inboundIds, len(changes) > 0, nil
 }
 
 // ResetAllClientsTraffic zeroes up/down for every client (accumulating into the
@@ -649,11 +650,30 @@ func (s *ClientService) ResetClients(tx *gorm.DB, dt int64) ([]uint, error) {
 // the global periodic traffic reset. Returns the inbounds of the clients it
 // re-enabled, whose users the caller updates in the running core.
 func (s *ClientService) ResetAllClientsTraffic() ([]uint, error) {
+	return resetAllClientsTraffic(nil)
+}
+
+// ApplyGlobalReset commits the next boundary together with the traffic reset.
+// A newly armed schedule (previous == 0) only records the first boundary.
+func (s *ClientService) ApplyGlobalReset(spec string, previous, next int64) ([]uint, error) {
+	return resetAllClientsTraffic(&resetSchedule{spec, previous, next})
+}
+
+func resetAllClientsTraffic(schedule *resetSchedule) ([]uint, error) {
 	db := database.GetDB()
 	dt := time.Now().Unix()
 	var inboundIds []uint
+	var changed bool
 
 	err := db.Transaction(func(tx *gorm.DB) error {
+		if schedule != nil {
+			if err := schedule.advance(tx); err != nil {
+				return err
+			}
+			if schedule.previous == 0 {
+				return nil
+			}
+		}
 		var disabled []model.Client
 		if err := tx.Model(model.Client{}).Select("inbounds").Where("enable = false").Find(&disabled).Error; err != nil {
 			return err
@@ -687,12 +707,15 @@ func (s *ClientService) ResetAllClientsTraffic() ([]uint, error) {
 			}).Error; err != nil {
 				return err
 			}
-			LastUpdate = dt
+			changed = true
 		}
 		return nil
 	})
 	if err != nil {
 		return nil, err
+	}
+	if changed {
+		atomic.StoreInt64(&LastUpdate, dt)
 	}
 	return inboundIds, nil
 }
