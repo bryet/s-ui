@@ -29,11 +29,11 @@ check_arch(){
         arch="386"
     elif [[ $arch == "aarch64" || $arch == "arm64" || $arch == armv8* ]]; then
         arch="arm64"
-    elif [[ $arch == "armv7l" || $arch == "armv7" || $arch == arm* ]]; then
+    elif [[ $arch == "armv7l" || $arch == "armv7" ]]; then
         arch="armv7"
     elif [[ $arch == "armv6l" || $arch == "armv6" ]]; then
         arch="armv6"
-    elif [[ $arch == "armv5l" || $arch == "armv5" ]]; then
+    elif [[ $arch == armv5* ]]; then
         arch="armv5"
     elif [[ $arch == "s390x" ]]; then
         arch="s390x"
@@ -53,7 +53,12 @@ check_release(){
         . /usr/lib/os-release
         release=$ID
     fi
-    os_version=$(echo $VERSION_ID | cut -d \" -f2 | cut -d . -f1)
+    os_version=${VERSION_ID%%.*}
+    local minor=0
+    if [[ "$VERSION_ID" == *.* ]]; then
+        minor=${VERSION_ID#*.}
+        minor=${minor%%.*}
+    fi
 
     if [[ "${release}" == "arch" ]]; then
         echo -e "${Info} 您的系统是 Arch Linux${Plain}"
@@ -84,11 +89,11 @@ check_release(){
             echo -e "${Error} 请使用Debian 12或以上版本!${Plain}\n" && exit 1
         fi
     elif [[ "${release}" == "almalinux" ]]; then
-        if [[ ${os_version} -lt 95 ]]; then
+        if (( os_version < 9 || (os_version == 9 && 10#$minor < 5) )); then
             echo -e "${Error} 请使用AlmaLinux 9.5或以上版本!${Plain}\n" && exit 1
         fi
     elif [[ "${release}" == "rocky" ]]; then
-        if [[ ${os_version} -lt 95 ]]; then
+        if (( os_version < 9 || (os_version == 9 && 10#$minor < 5) )); then
             echo -e "${Error} 请使用Rocky Linux 9.5或以上版本!${Plain}\n" && exit 1
         fi
     elif [[ "${release}" == "ol" ]]; then
@@ -120,34 +125,28 @@ check_pmc(){
     if [[ "$release" == "debian" || "$release" == "ubuntu" || "$release" == "kali" || "$release" == "armbian" ]]; then
         updates="apt update -y"
         installs="apt install -y"
-        apps=("wget" "curl" "tar" "openssl" )
     elif [[ "$release" == "alpine" ]]; then
         updates="apk update"
         installs="apk add --no-cache"
-        apps=("wget" "curl" "tar" "openssl" )
-    elif [[ "$release" == "almalinux" || "$release" == "rocky" || "$release" == "oracle" || "$release" == "centos" ]]; then
+    elif [[ "$release" == "almalinux" || "$release" == "rocky" || "$release" == "ol" || "$release" == "centos" ]]; then
         updates="yum update -y"
         installs="yum install -y"
-        apps=("wget" "curl" "tar" "openssl" )
     elif [[ "$release" == "fedora" || "$release" == "amzn" || "$release" == "rhel" ]]; then
         updates="dnf update -y"
         installs="dnf install -y"
-        apps=("wget" "curl" "tar" "openssl" )
     elif [[ "$release" == "arch" || "$release" == "manjaro" || "$release" == "parch" ]]; then
         updates="pacman -Sy"
         installs="pacman -S --noconfirm"
-        apps=("wget" "curl" "tar" "openssl" )
     elif [[ "$release" == "opensuse" || "$release" == "opensuse-leap" || "$release" == "opensuse-tumbleweed" ]]; then
         updates="zypper refresh"
         installs="zypper install -y"
-        apps=("wget" "curl" "tar" "openssl" )
     fi
 }
 
 install_base(){
     check_pmc
-    DEPS=()  # 重要：初始化数组
-    cmds=("wget" "curl" "tar" "openssl" )
+    local DEPS=() apps=("curl" "tar" "openssl" "util-linux")
+    cmds=("curl" "tar" "openssl" "flock")
 
     for i in "${!cmds[@]}"; do
         if ! command -v "${cmds[i]}" &>/dev/null; then
@@ -157,204 +156,236 @@ install_base(){
     
     if [ ${#DEPS[@]} -gt 0 ]; then
         echo -e "${Tip} 安装依赖列表：${Green}${DEPS[*]}${Plain} 请稍后..."
-        $updates 
-        $installs "${DEPS[@]}" 
+        $updates
+        $installs "${DEPS[@]}"
         echo -e "${Success} 依赖安装完成！${Plain}"
     else
         echo -e "${Success} 所有依赖已存在，不需要额外安装。${Plain}"
     fi
 }
 
-gen_random_string(){
-    local length="$1"
-    openssl rand -base64 $((length * 2)) \
-        | tr -dc 'a-zA-Z0-9' \
-        | head -c "$length"
+app_dir=/usr/local/s-ui
+unit=/etc/systemd/system/s-ui.service
+manager=/usr/bin/s-ui
+repo=bryet/s-ui
+
+fail(){
+    echo -e "${Error} $*" >&2
+    exit 1
 }
 
-config_after_install(){
-    echo -e "${Info} 正在配置面板设置..."
-
-    local URL_lists=(
-        "https://api4.ipify.org"
-        "https://ipv4.icanhazip.com"
-        "https://v4.api.ipinfo.io/ip"
-        "https://ipv4.myexternalip.com/raw"
-        "https://4.ident.me"
-        "https://check-host.net/ip"
+# The download and all checks run while the previous version is still up.
+download_release(){
+    check_arch
+    local archive="s-ui-linux-${arch}.tar.gz" url checksum
+    if [[ -z "$version" ]]; then
+        version=$(curl -fsSL --max-time 30 "https://api.github.com/repos/$repo/releases/latest" |
+            sed -nE 's/.*"tag_name":[[:space:]]*"([^"]+)".*/\1/p')
+    fi
+    [[ "$version" =~ ^[[:alnum:]][[:alnum:]_.+-]*$ ]] || fail "无法获取有效的发布版本"
+    url="https://github.com/$repo/releases/download/$version"
+    echo -e "${Info} 正在下载并校验 S-UI $version ..."
+    curl -fsSL --retry 2 --max-time 60 "$url/SHA256SUMS" -o "$stage/SHA256SUMS"
+    checksum=$(awk -v name="$archive" '$2 == name || $2 == "*" name { print $1 }' "$stage/SHA256SUMS")
+    [[ "$checksum" =~ ^[[:xdigit:]]{64}$ ]] || fail "缺少唯一有效的 $archive 校验值"
+    curl -fsSL --retry 2 --max-time 600 "$url/$archive" -o "$stage/$archive"
+    (
+        cd "$stage"
+        printf '%s  %s\n' "$checksum" "$archive" | sha256sum -c -
+        tar -xzf "$archive" --strip-components=1 s-ui/sui s-ui/s-ui.sh s-ui/s-ui.service
     )
-    local server_ip=""
-    
-    echo -e "${Info} 正在获取服务器公网 IP..."
-    for ip_address in "${URL_lists[@]}"; do
-        local response=$(curl -s -w "\n%{http_code}" --max-time 3 "${ip_address}" 2> /dev/null)
-        local http_code=$(echo "$response" | tail -n1)
-        local ip_result=$(echo "$response" | head -n-1 | tr -d '[:space:]"')
-        if [[ "${http_code}" == "200" && "${ip_result}" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            server_ip="${ip_result}"
-            echo -e "${Success} 检测到服务器 IP: ${Green}${server_ip}${Plain}"
-            break
+}
+
+check_release_files(){
+    local file actual
+    for file in sui s-ui.sh s-ui.service; do
+        [[ -f "$stage/$file" && -s "$stage/$file" && ! -L "$stage/$file" ]] || fail "发布包文件无效：$file"
+    done
+    bash -n "$stage/s-ui.sh"
+    chmod 755 "$stage/sui"
+    actual=$(timeout 30 "$stage/sui" -v | awk '$1=="S-UI" && $2=="Panel" && NF==3 {print $3}')
+    [[ -n "$actual" && "$actual" == "${version#v}" ]] || fail "程序版本与发布版本不一致"
+}
+
+configure_new_install(){
+    local custom config_port config_username config_password
+    local init_dir="$stage/db" db=$1
+    read -rp "是否自定义面板设置？(y/N，默认自动生成端口和密码): " custom || custom=n
+    if [[ "$custom" == [yY] ]]; then
+        read -rp "面板端口 (10000-65535，留空自动生成): " config_port || fail "未读到面板端口"
+        read -rp "用户名 (留空自动生成): " config_username || fail "未读到用户名"
+        IFS= read -rsp "密码 (留空自动生成): " config_password || fail "未读到密码"
+        echo
+        config_username=${config_username:-$(openssl rand -hex 4)}
+    else
+        config_username=admin
+    fi
+    config_port=${config_port:-$(shuf -i 10000-65535 -n 1)}
+    [[ "$config_port" =~ ^[1-9][0-9]{4}$ && "$config_port" -le 65535 ]] || fail "面板端口无效"
+    config_password=${config_password:-$(openssl rand -hex 12)}
+    [[ -n "$config_username" && -n "$config_password" ]] || fail "生成初始配置失败"
+
+    # Older releases can exit zero after reporting a failed write.
+    local result
+    result=$(SUI_DB_FOLDER="$init_dir" "$stage/sui" admin -username "$config_username" -password "$config_password")
+    grep -qx 'reset admin credentials success' <<<"$result" || fail "设置管理员失败"
+    printf '用户名: %s\n密码: %s\n' "$config_username" "$config_password"
+    result=$(SUI_DB_FOLDER="$init_dir" "$stage/sui" setting -port "$config_port" -path app -subPort 2094 -subPath sub)
+    local field
+    for field in port path 'sub port' 'sub path'; do
+        grep -qx "set $field success" <<<"$result" || fail "设置 $field 失败"
+    done
+    mkdir -p -m 700 -- "${db%/*}"
+    [[ -s "$init_dir/s-ui.db" && ! -e "$db" && ! -e "$db-wal" && ! -e "$db-journal" ]] || fail "无法安全写入初始数据库"
+    # Copy sidecars first. Publish the main database last.
+    local suffix
+    for suffix in -wal -shm -journal ''; do
+        if [[ -f "$init_dir/s-ui.db$suffix" ]]; then
+            replace_file "$init_dir/s-ui.db$suffix" "$db$suffix" 600
         fi
     done
+    printf '面板端口: %s，路径: /app/，订阅端口: 2094\n' "$config_port"
+    echo -e "${Warning} 请保存凭据，在受信任的网络中访问面板并配置 HTTPS。"
+}
 
-    if [[ -z "$server_ip" ]]; then
-        echo -e "${Warning} 无法从任何服务商自动检测到服务器 IP。${Plain}"
-        while [[ -z "$server_ip" ]]; do
-            read -rp "$(echo -e "${Tip} 请输入服务器的公网 IPv4 地址: ")" server_ip
-            server_ip="${server_ip// /}"
-            if [[ ! "$server_ip" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-                echo -e "${Error} 无效的 IPv4 地址，请重新输入。${Plain}"
-                server_ip=""
-            fi
-        done
-    fi
-
-    if [ ! -f "/usr/local/s-ui/db/s-ui.db" ]; then
-        local config_path=app
-        local config_subPort=2094
-        local config_subPath=sub
-            
-        read -rp "$(echo -e "${Tip} 是否自定义面板设置？(y/N, 默认N): ")" set_config
-        if [[ "${set_config}" == "y" || "${set_config}" == "Y" ]]; then
-            # 设置端口
-            read -rp "$(echo -e "${Tip} 是否自定义面板端口？(y/n, 留空将自动生成): ")" config_confirm
-            if [[ "${config_confirm}" == "y" || "${config_confirm}" == "Y" ]]; then
-                while true; do
-                    read -rp "$(echo -e "${Tip} 请输入面板端口 (10000-65535): ")" config_port
-                    if [[ "$config_port" =~ ^[0-9]+$ ]] && [ "$config_port" -ge 10000 ] && [ "$config_port" -le 65535 ]; then
-                        echo -e "${Info} 面板端口: ${Green}${config_port}${Plain}"
-                        break
-                    else
-                        echo -e "${Error} 无效输入，请输入 10000-65535 之间的数字。${Plain}"
-                    fi
-                done
-            else
-                config_port=$(shuf -i 10000-65535 -n 1)
-                echo -e "${Info} 已生成随机端口: ${Green}${config_port}${Plain}"
-            fi
-
-            # 设置用户名
-            read -rp "$(echo -e "${Tip} 请设置您的用户名 (留空将自动生成): ")" config_username
-            if [[ -z "${config_username}" ]]; then
-                config_username=$(gen_random_string 7)
-                echo -e "${Info} 您的用户名将设定为: ${Green}${config_username}${Plain}"
-            fi
-        
-            # 设置密码
-            read -rp "$(echo -e "${Tip} 请设置您的用户密码 (留空将自动生成): ")" config_password
-            if [[ -z "${config_password}" ]]; then
-                config_password=$(gen_random_string 9)
-                echo -e "${Info} 您的用户密码将设定为: ${Green}${config_password}${Plain}"
-            fi
-        else
-            config_port=$(shuf -i 10000-65535 -n 1)
-            local config_username=admin
-            local config_password=admin
-        fi
-        
-        echo -e "${Info} 正在应用面板配置..."
-        /usr/local/s-ui/sui admin -username ${config_username} -password ${config_password} &>/dev/null
-        /usr/local/s-ui/sui setting -port ${config_port} -path ${config_path} -subPort ${config_subPort} -subPath ${config_subPath} &>/dev/null
-
-        # Display final credentials and access information
-        echo ""
-        echo -e "${Green}═══════════════════════════════════════════════════════${Plain}"
-        echo -e "${Green}                    面板安装完成！                      ${Plain}"
-        echo -e "${Green}═══════════════════════════════════════════════════════${Plain}"
-        echo -e "${Green}用户名:     ${Plain}${config_username}"
-        echo -e "${Green}密码:       ${Plain}${config_password}"
-        echo -e "${Green}端口:       ${Plain}${config_port}"
-        echo -e "${Green}Web根路径:  ${Plain}${config_path}"
-        echo -e "${Green}访问地址:   ${Plain}${Yellow}http://${server_ip}:${config_port}/${config_path}${Plain}"
-        echo -e "${Green}═══════════════════════════════════════════════════════${Plain}"
-        echo -e "${Warning} ⚠ 重要：请妥善保存这些凭据！${Plain}"
-        echo -e "${Warning} ⚠ 面板使用纯 HTTP 协议，请确保在受信任的网络环境中使用。${Plain}"
-        echo -e "${Warning} ⚠ 如需修改配置，请运行 ${Green}s-ui${Plain} 命令。${Plain}"
-    else
-        local config_username=$(/usr/local/s-ui/sui admin -show | grep "Username:" | awk '{print $NF}')
-        local config_port=$(/usr/local/s-ui/sui setting -show | grep "Panel port:" | awk '{print $NF}')
-        local config_path=$(/usr/local/s-ui/sui setting -show | grep "Panel path:" | awk '{print $NF}' | sed -e 's/^\///' -e 's/\/$//')
-        echo ""
-        echo -e "${Green}═══════════════════════════════════════════════════════${Plain}"
-        echo -e "${Green}                    面板升级完成！                      ${Plain}"
-        echo -e "${Green}═══════════════════════════════════════════════════════${Plain}"
-        echo -e "${Green}用户名:     ${Plain}${config_username}"
-        echo -e "${Green}端口:       ${Plain}${config_port}"
-        echo -e "${Green}Web根路径:  ${Plain}${config_path}"
-        echo -e "${Green}访问地址:   ${Plain}${Yellow}http://${server_ip}:${config_port}/${config_path}${Plain}"
-        echo -e "${Green}═══════════════════════════════════════════════════════${Plain}"
-        echo -e "${Warning} ⚠ 重要：请妥善保存这些凭据！${Plain}"
-        echo -e "${Warning} ⚠ 面板使用纯 HTTP 协议，请确保在受信任的网络环境中使用。${Plain}"
-        echo -e "${Warning} ⚠ 如需修改配置，请运行 ${Green}s-ui${Plain} 命令。${Plain}"
+# Replace one file through a rename on its own filesystem.
+replace_file(){
+    local tmp
+    tmp=$(mktemp "$2.new.XXXXXXXX")
+    if ! install -m "$3" "$1" "$tmp" || ! mv -fT "$tmp" "$2"; then
+        rm -f -- "$tmp"
+        fail "替换 $2 失败"
     fi
 }
 
-prepare_services(){
-    if [[ -f "/etc/systemd/system/sing-box.service" ]]; then
-        echo -e "${Warning} 停止 sing-box 服务... ${Plain}"
-        systemctl stop sing-box
-        rm -f /usr/local/s-ui/bin/sing-box /usr/local/s-ui/bin/runSingbox.sh /usr/local/s-ui/bin/signal
-        echo -e "${Success} sing-box 服务已停止并清理${Plain}"
+backup_before_upgrade(){
+    local file db=$1 pending
+    mkdir -p "$app_dir/backup"
+    pending=$(mktemp -d "$app_dir/backup/.partial-XXXXXXXX")
+    mkdir "$pending/db"
+    for file in "$app_dir/sui" "$app_dir/s-ui.sh" "$app_dir/s-ui.service"; do
+        if [[ -f "$file" ]]; then cp -p -- "$file" "$pending/"; fi
+    done
+    if [[ -f "$manager" ]]; then cp -p -- "$manager" "$pending/manager"; fi
+    if [[ -f "$unit" ]]; then cp -p -- "$unit" "$pending/unit"; fi
+    # The service is stopped. Include uncheckpointed WAL pages and rollback journals.
+    for file in "$db" "$db-wal" "$db-shm" "$db-journal"; do
+        if [[ -f "$file" ]]; then cp -p -- "$file" "$pending/db/"; fi
+    done
+    [[ -s "$pending/db/s-ui.db" ]] || fail "数据库未备份，已中止升级"
+    mv -T -- "$pending" "$app_dir/backup/upgrade-${pending##*-}"
+    backup="$app_dir/backup/upgrade-${pending##*-}"
+    echo -e "${Info} 更新前的程序和数据库已保存至 $backup"
+}
+
+cleanup(){
+    local status=$?
+    if (( status != 0 )); then
+        echo -e "${Error} 安装或升级失败，阶段：$phase" >&2
+        if [[ "$restart_old" == yes ]]; then
+            systemctl start s-ui || echo -e "${Error} 旧服务未能重新启动" >&2
+        elif [[ -n "$backup" ]]; then
+            echo -e "${Warning} 请核查服务日志和备份 $backup，未自动覆盖数据库。" >&2
+        fi
     fi
-    if [[ -e "/usr/local/s-ui/bin" ]]; then
-        echo -e "${Green}###############################################################${Plain}"
-        echo -e "${Warning} /usr/local/s-ui/bin${Plain} 目录是否存在!"
-        echo -e "${Tip} 请检查内容并在迁移后手动删除。 ${Plain}"
-        echo -e "${Green}###############################################################${Plain}"
+    rm -rf -- "$stage"
+}
+
+apply_release(){
+    local db="${SUI_DB_FOLDER:-$app_dir/db}/s-ui.db" new_install=no
+    phase=检查发布包
+    [[ "$db" != *$'\n'* && "$db" != *$'\r'* ]] || fail "无效的数据库目录"
+    check_release_files
+    # Both the command-line installer and the transient unit acquire this lock.
+    exec 9<"$app_dir"
+    flock -n 9 || fail "已有安装或升级正在执行"
+    if [[ -f "$db" ]]; then
+        phase=停止服务
+        if systemctl is-active --quiet s-ui; then
+            systemctl stop s-ui
+            restart_old=yes
+        elif [[ -f "$unit" || "$panel_upgrade" == yes ]]; then
+            systemctl stop s-ui
+        fi
+        phase=备份
+        backup_before_upgrade "$db"
+    elif [[ "$panel_upgrade" == yes || -f "$unit" || -f "$app_dir/sui" ]]; then
+        fail "未找到已有安装的数据库 $db，请检查 SUI_DB_FOLDER"
+    else
+        new_install=yes
+    fi
+
+    if [[ "$new_install" == yes ]]; then
+        phase=初始设置
+        configure_new_install "$db"
+    fi
+    phase=替换程序
+    mv -fT "$stage/sui" "$app_dir/sui"
+    # After migration begins a previous binary may no longer understand the DB.
+    restart_old=no
+    if [[ "$new_install" == no ]]; then
+        phase=迁移数据库
+        "$app_dir/sui" migrate
+    fi
+    phase=安装服务
+    replace_file "$stage/s-ui.sh" "$app_dir/s-ui.sh" 755
+    replace_file "$stage/s-ui.service" "$app_dir/s-ui.service" 644
+    replace_file "$stage/s-ui.sh" "$manager" 755
+    # Keep the operator's environment, working directory and other unit edits.
+    if [[ ! -f "$unit" ]]; then
+        if [[ -n "$SUI_DB_FOLDER" ]]; then
+            # Quote the custom folder in the new unit so the service uses
+            # the same database as the initial configuration and healthcheck.
+            local folder=${SUI_DB_FOLDER//\\/\\\\}
+            folder=${folder//\"/\\\"}
+            folder=${folder//%/%%}
+            printf '\n[Service]\nEnvironment="SUI_DB_FOLDER=%s"\n' "$folder" >> "$stage/s-ui.service"
+        fi
+        replace_file "$stage/s-ui.service" "$unit" 644
     fi
     systemctl daemon-reload
-}
-
-install_s-ui(){
-    check_arch
-    cd /tmp/
-
-    if [ $# == 0 ]; then
-        echo -e "${Info} 正在获取最新版本信息...${Plain}"
-        last_version=$(curl -Ls "https://api.github.com/repos/bryet/s-ui/releases/latest" | grep '"tag_name":' | sed -E 's/.*"([^"]+)".*/\1/')
-        if [[ ! -n "$last_version" ]]; then
-            echo -e "${Error} 无法获取 s-ui 版本，这可能是由于 GitHub API 限制所致，请稍后再试${Plain}"
-            exit 1
-        fi
-        echo -e "${Success} 已获取 S-UI 最新版本: ${Green}${last_version}${Plain}，开始安装..."
-        wget --no-check-certificate -O /tmp/s-ui-linux-${arch}.tar.gz https://github.com/bryet/s-ui/releases/download/${last_version}/s-ui-linux-${arch}.tar.gz
-        if [[ $? -ne 0 ]]; then
-            echo -e "${Error} 下载 s-ui 失败，请确保您的服务器能够访问 GitHub ${Plain}"
-            exit 1
-        fi
+    phase=启动服务
+    if [[ "$panel_upgrade" == yes ]]; then
+        systemctl start s-ui
     else
-        last_version=$1
-        url="https://github.com/bryet/s-ui/releases/download/${last_version}/s-ui-linux-${arch}.tar.gz"
-        echo -e "${Info} 开始安装 S-UI ${last_version}${Plain}"
-        wget --no-check-certificate -O /tmp/s-ui-linux-${arch}.tar.gz ${url}
-        if [[ $? -ne 0 ]]; then
-            echo -e "${Error} 下载 s-ui ${last_version} 失败，请确认该版本是否存在。${Plain}"
-            exit 1
+        systemctl enable s-ui --now
+    fi
+    phase=健康检查
+    for ((i=0; i<30; i++)); do
+        if systemctl is-active --quiet s-ui && "$app_dir/sui" healthcheck >/dev/null 2>&1; then
+            echo -e "${Success} s-ui $version 面板已启动并通过监听检查。"
+            if [[ "$panel_upgrade" == no ]]; then
+                echo -e "${Tip} 查看面板访问地址：$app_dir/sui uri"
+            fi
+            return 0
         fi
-    fi
-
-    if [[ -e /usr/local/s-ui/ ]]; then
-        echo -e "${Info} 检测到已安装的 S-UI，正在停止服务...${Plain}"
-        systemctl stop s-ui
-    fi
-
-    echo -e "${Info} 正在解压文件...${Plain}"
-    tar zxvf s-ui-linux-${arch}.tar.gz
-    rm s-ui-linux-${arch}.tar.gz -f
-
-    cp -rf s-ui/s-ui.sh /usr/bin/s-ui
-    chmod +x /usr/bin/s-ui
-    cp -rf s-ui /usr/local/
-    cp -f s-ui/*.service /etc/systemd/system/
-    rm -rf s-ui
-    config_after_install
-    prepare_services
-    systemctl enable s-ui --now
-    echo
-    echo -e "${Green}s-ui ${last_version}${Plain} 安装完成，现在已经正常运行了..."
-    echo
-    s-ui help
+        sleep 1
+    done
+    fail "面板未通过健康检查，请查看 journalctl -u s-ui"
 }
 
-install_base
-install_s-ui $1
+main(){
+    set -eo pipefail
+    # Keep cleanup state alive after main returns and the EXIT trap runs.
+    version=${1:-} stage="" backup="" phase=准备 restart_old=no panel_upgrade=no
+    if [[ "$version" == --apply-upgrade ]]; then
+        # Only a directory created next to the running binary by upgrade.go.
+        stage=$(dirname -- "${BASH_SOURCE[0]}")
+        [[ "${stage%/*}" == "$app_dir" && "${stage##*/}" =~ ^\.update-[0-9]+$ ]] || fail "无效的升级目录"
+        panel_upgrade=yes
+        version=${2:-}
+        trap cleanup EXIT
+        sleep 2
+    else
+        install_base
+        mkdir -p "$app_dir"
+        stage=$(mktemp -d "$app_dir/.install-XXXXXXXX")
+        trap cleanup EXIT
+        phase=下载与校验
+        download_release
+    fi
+    cd "$app_dir"
+    apply_release
+}
+
+main "$@"

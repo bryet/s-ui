@@ -19,6 +19,9 @@ func MigrateDb() error {
 	// void running on first install
 	path := config.GetDBPath()
 	if _, err := os.Stat(path); err != nil {
+		if !os.IsNotExist(err) {
+			return fmt.Errorf("checking database: %w", err)
+		}
 		fmt.Println("Database not found")
 		return nil
 	}
@@ -41,7 +44,7 @@ func MigrateDb() error {
 		}
 	}()
 
-	currentVersion := config.GetVersion()
+	currentVersion := config.GetSchemaVersion()
 	dbVersion := ""
 	// An unreadable settings table must not look like an unset version, which
 	// would send the whole legacy chain through again.
@@ -55,6 +58,12 @@ func MigrateDb() error {
 		return nil
 	}
 
+	// The first L2TP release workflow (based on 1.6.11) embedded its
+	// default tag "latest" in config/version. Treating it as version zero
+	// replays the old TLS and outbound rewrites on already migrated data.
+	if dbVersion == "latest" {
+		dbVersion = "1.6.11"
+	}
 	fmt.Println("Start migrating database...")
 
 	// Before 1.2

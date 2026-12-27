@@ -57,7 +57,7 @@
             variant="tonal"
             :text="$t('update.dockerHint')"
           />
-          <pre class="command">docker compose pull &amp;&amp; docker compose up -d</pre>
+          <pre class="command">docker compose up -d --build</pre>
         </template>
 
         <template v-else-if="update.method == 'systemd'">

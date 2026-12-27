@@ -52,7 +52,7 @@ export default {
     systemdHint: "Phiên bản mới được tải từ GitHub, kiểm tra bằng checksum đã công bố rồi cài đặt. Sau đó bảng điều khiển khởi động lại.",
     restarting: "Đang cài đặt và khởi động lại. Trang sẽ tự tải lại khi bảng điều khiển hoạt động trở lại.",
     timeout: "Bảng điều khiển không khởi động lại được. Kiểm tra trên máy chủ: systemctl status s-ui",
-    dockerHint: "Bảng điều khiển chạy trong Docker và không thể tự thay image. Hãy kéo image mới và tạo lại container từ máy chủ:",
+    dockerHint: "Trên máy chủ Docker, chuyển sang bản phát hành bryet/s-ui mong muốn và dựng lại image từ thư mục mã nguồn.",
     manualHint: "Bản cài này không thể cập nhật từ bảng điều khiển. Chạy lệnh sau trên máy chủ:",
   },
   theme: {

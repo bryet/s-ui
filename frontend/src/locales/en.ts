@@ -52,7 +52,7 @@ export default {
     systemdHint: "The new version is downloaded from GitHub, checked against its published checksum and installed. The panel then restarts on it.",
     restarting: "Installing and restarting the panel. This page reloads when it is back.",
     timeout: "The panel did not come back. Check it on the server with: systemctl status s-ui",
-    dockerHint: "This panel runs in Docker and cannot replace its own image. Pull the new image and recreate the container from the host:",
+    dockerHint: "On the Docker host, check out the desired release of bryet/s-ui and rebuild the image from its source directory.",
     manualHint: "This installation cannot be updated from the panel. Run this on the server:",
   },
   theme: {

@@ -117,7 +117,7 @@ func TestImportClearsCertificatesThisServerCannotLoad(t *testing.T) {
 				t.Fatal(err)
 			}
 			rows := []model.Setting{
-				{Key: "version", Value: config.GetVersion()},
+				{Key: "version", Value: config.GetSchemaVersion()},
 				{Key: "webCertFile", Value: tc.web[0]},
 				{Key: "webKeyFile", Value: tc.web[1]},
 				{Key: "subCertFile", Value: tc.sub[0]},
@@ -183,7 +183,7 @@ func TestRestoreKeepsHeadersAndRules(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := map[string]string{
-		"version":          config.GetVersion(),
+		"version":          config.GetSchemaVersion(),
 		"subCustomHeaders": "# comment\nProfile-Title: my panel\nX-Extra: 1",
 		"config": `{"log":{"level":"info"},"route":{"rules":[{"action":"sniff"},` +
 			`{"rule_set":["geosite-ads"],"action":"reject"}],"rule_set":[{"tag":"geosite-ads","type":"remote",` +
@@ -215,5 +215,94 @@ func TestRestoreKeepsHeadersAndRules(t *testing.T) {
 		if got[key] != want[key] {
 			t.Errorf("%s after restore = %q, want %q", key, got[key], want[key])
 		}
+	}
+}
+
+func TestRestoreKeepsDistinctFallbacksAndUnrelatedFiles(t *testing.T) {
+	logger.InitLogger(logging.ERROR)
+	t.Setenv("SUI_DB_FOLDER", t.TempDir())
+	path := config.GetDBPath()
+	if err := InitDB(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Create(&model.Setting{Key: "version", Value: config.GetSchemaVersion()}).Error; err != nil {
+		t.Fatal(err)
+	}
+	data, err := GetDb("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path+".temp", []byte("keep"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, marker := range []string{"one", "two"} {
+		if err := db.Create(&model.Setting{Key: "marker", Value: marker}).Error; err != nil {
+			t.Fatal(err)
+		}
+		if _, err := importDB(uploadFile{bytes.NewReader(data)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	fallbacks, err := filepath.Glob(path + ".backup-*")
+	if err != nil || len(fallbacks) != 2 {
+		t.Fatalf("fallbacks = %v, err = %v", fallbacks, err)
+	}
+	seen := map[string]bool{}
+	for _, file := range fallbacks {
+		contents, err := os.ReadFile(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var marker string
+		if err := openBackup(t, contents).Raw("SELECT value FROM settings WHERE key='marker'").Scan(&marker).Error; err != nil {
+			t.Fatal(err)
+		}
+		seen[marker] = true
+	}
+	if !seen["one"] || !seen["two"] {
+		t.Fatalf("missing fallback data: %v", seen)
+	}
+	if got, err := os.ReadFile(path + ".temp"); err != nil || string(got) != "keep" {
+		t.Fatal("unrelated file was replaced")
+	}
+}
+
+func TestRestoreStopsOnBusyCheckpoint(t *testing.T) {
+	t.Setenv("SUI_DB_FOLDER", t.TempDir())
+	if err := InitDB(config.GetDBPath()); err != nil {
+		t.Fatal(err)
+	}
+	data, err := GetDb("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pool, err := db.DB()
+	if err != nil {
+		t.Fatal(err)
+	}
+	reader, err := pool.Conn(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	if _, err := reader.ExecContext(t.Context(), "BEGIN DEFERRED"); err != nil {
+		t.Fatal(err)
+	}
+	defer reader.ExecContext(t.Context(), "ROLLBACK")
+	var count int
+	if err := reader.QueryRowContext(t.Context(), "SELECT COUNT(*) FROM settings").Scan(&count); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Exec("PRAGMA busy_timeout = 20").Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Create(&model.Setting{Key: "marker", Value: "pending"}).Error; err != nil {
+		t.Fatal(err)
+	}
+	if _, err := importDB(uploadFile{bytes.NewReader(data)}); err == nil {
+		t.Fatal("restore proceeded during a busy checkpoint")
+	}
+	if got := settingValues(t, "marker")["marker"]; got != "pending" {
+		t.Fatalf("lost pending value: %q", got)
 	}
 }

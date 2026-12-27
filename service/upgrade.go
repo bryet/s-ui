@@ -17,7 +17,7 @@ import (
 	"runtime"
 	"runtime/debug"
 	"strings"
-	"sync/atomic"
+	"sync"
 	"time"
 
 	"github.com/alireza0/s-ui/logger"
@@ -25,7 +25,7 @@ import (
 )
 
 const (
-	releaseDownloadURL = "https://github.com/alireza0/s-ui/releases/download/"
+	installedBinary = "/usr/local/s-ui/sui"
 	// The unit install.sh writes. Upgrading in place only makes sense for the
 	// installation that unit runs; anything else was set up by hand.
 	systemdUnit = "s-ui.service"
@@ -37,7 +37,29 @@ const (
 // Only a plain dotted tag reaches a URL or the restart script.
 var releaseTagPattern = regexp.MustCompile(`^v?[0-9]+(\.[0-9]+)*$`)
 
-var upgrading atomic.Bool
+// A scheduled installer can fail before it stops the current process, e.g.
+// if another installation holds the lock. Its EXIT trap removes the staging
+// directory in that case, allowing a retry without restarting the panel.
+type upgradeState struct {
+	sync.Mutex
+	stage string
+}
+
+func (u *upgradeState) begin() bool {
+	if !u.TryLock() {
+		return false
+	}
+	if u.stage != "" {
+		if _, err := os.Stat(u.stage); !os.IsNotExist(err) {
+			u.Unlock()
+			return false
+		}
+		u.stage = ""
+	}
+	return true
+}
+
+var upgrading upgradeState
 
 // updateMethod tells a container, the systemd service install.sh sets up, and
 // everything else apart.
@@ -56,7 +78,7 @@ func updateMethod() string {
 			return UpdateDocker
 		}
 	}
-	if runsAsSystemdUnit() {
+	if exe, err := os.Executable(); err == nil && exe == installedBinary && runsAsSystemdUnit() {
 		if _, err := exec.LookPath("systemd-run"); err == nil {
 			return UpdateSystemd
 		}
@@ -102,10 +124,8 @@ func releaseArch() (string, error) {
 }
 
 // Upgrade installs the latest release over this one and has systemd restart
-// the panel on it. The files are fetched, checked and swapped in while the
-// panel keeps running, so a failure on the way leaves it as it was; only the
-// stop, migration and start run outside it, in a transient unit that outlives
-// the service it restarts.
+// the panel on it. Only the transient unit can stop the panel and replace
+// its files. A failed download or scheduling request leaves the install intact.
 func (s *UpdateService) Upgrade() error {
 	info := s.CheckUpdate()
 	if info.Method != UpdateSystemd {
@@ -117,17 +137,14 @@ func (s *UpdateService) Upgrade() error {
 	if !releaseTagPattern.MatchString(info.tag) {
 		return common.NewError("unexpected release tag: ", info.tag)
 	}
-	if !upgrading.CompareAndSwap(false, true) {
+	if !upgrading.begin() {
 		return common.NewError("an update is already running")
 	}
-	err := s.upgradeTo(info.tag)
-	if err != nil {
-		upgrading.Store(false)
-	}
-	return err
+	defer upgrading.Unlock()
+	return upgrading.upgradeTo(info.tag)
 }
 
-func (s *UpdateService) upgradeTo(tag string) error {
+func (u *upgradeState) upgradeTo(tag string) error {
 	arch, err := releaseArch()
 	if err != nil {
 		return err
@@ -139,8 +156,7 @@ func (s *UpdateService) upgradeTo(tag string) error {
 	if exe, err = filepath.EvalSymlinks(exe); err != nil {
 		return err
 	}
-	// It is quoted into the restart script.
-	if strings.ContainsAny(exe, "'\n") {
+	if exe != installedBinary {
 		return common.NewError("unsupported install path: ", exe)
 	}
 
@@ -149,7 +165,11 @@ func (s *UpdateService) upgradeTo(tag string) error {
 	if err != nil {
 		return err
 	}
-	defer os.RemoveAll(stage)
+	defer func() {
+		if u.stage != stage {
+			os.RemoveAll(stage)
+		}
+	}()
 
 	archiveName := "s-ui-linux-" + arch + ".tar.gz"
 	base := releaseDownloadURL + tag + "/"
@@ -179,21 +199,11 @@ func (s *UpdateService) upgradeTo(tag string) error {
 		return err
 	}
 
-	// The running process keeps its own inode; the rename only changes what
-	// the next start executes.
-	if err := os.Rename(newBin, exe); err != nil {
+	if err := scheduleRestart(stage, tag); err != nil {
 		return err
 	}
-	// The same files install.sh refreshes. Neither is needed to come back up,
-	// so a failure is reported and the update goes on.
-	if err := replaceFile(filepath.Join(stage, "s-ui.sh"), "/usr/bin/s-ui", 0755); err != nil {
-		logger.Warning("update: unable to replace /usr/bin/s-ui:", err)
-	}
-	if err := replaceFile(filepath.Join(stage, systemdUnit), "/etc/systemd/system/"+systemdUnit, 0644); err != nil {
-		logger.Warning("update: unable to replace the systemd unit:", err)
-	}
-
-	return scheduleRestart(exe)
+	u.stage = stage
+	return nil
 }
 
 func downloadText(url string) (string, error) {
@@ -249,7 +259,7 @@ func checksumFor(sums, name string) string {
 	return ""
 }
 
-// extractRelease takes the three files a release ships from its s-ui/
+// extractRelease takes the four files a release ships from its s-ui/
 // directory and ignores everything else, so no entry name can reach a path
 // outside dst.
 func extractRelease(archive, dst string) error {
@@ -264,7 +274,7 @@ func extractRelease(archive, dst string) error {
 	}
 	defer gz.Close()
 
-	wanted := map[string]os.FileMode{"sui": 0755, "s-ui.sh": 0755, systemdUnit: 0644}
+	wanted := map[string]os.FileMode{"sui": 0755, "s-ui.sh": 0755, systemdUnit: 0644, "install.sh": 0755}
 	found := make(map[string]bool)
 	tr := tar.NewReader(gz)
 	for {
@@ -283,7 +293,10 @@ func extractRelease(archive, dst string) error {
 		if dir != "s-ui/" || !ok {
 			continue
 		}
-		out, err := os.OpenFile(filepath.Join(dst, name), os.O_CREATE|os.O_WRONLY|os.O_TRUNC, mode)
+		if hdr.Size <= 0 || hdr.Size > maxArchiveSize || found[name] {
+			return common.NewError("invalid release entry: ", name)
+		}
+		out, err := os.OpenFile(filepath.Join(dst, name), os.O_CREATE|os.O_WRONLY|os.O_EXCL, mode)
 		if err != nil {
 			return err
 		}
@@ -296,8 +309,10 @@ func extractRelease(archive, dst string) error {
 		}
 		found[name] = true
 	}
-	if !found["sui"] {
-		return common.NewError("no s-ui/sui in the archive")
+	for name := range wanted {
+		if !found[name] {
+			return common.NewError("no s-ui/", name, " in the archive")
+		}
 	}
 	return nil
 }
@@ -311,49 +326,38 @@ func checkBinary(bin, version string) error {
 	if err != nil {
 		return common.NewError("the new binary does not run on this server: ", err)
 	}
-	if !strings.Contains(string(out), version) {
-		return common.NewError("the new binary reports an unexpected version")
+	for _, line := range strings.Split(string(out), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) == 3 && fields[0] == "S-UI" && fields[1] == "Panel" && fields[2] == version {
+			return nil
+		}
 	}
-	return nil
+	return common.NewError("the new binary reports an unexpected version")
 }
 
-// replaceFile swaps src in for dst through a rename beside dst, so a reader
-// never sees half a file.
-func replaceFile(src, dst string, mode os.FileMode) error {
-	data, err := os.ReadFile(src)
-	if err != nil {
-		return err
+// Use the installer from this same verified archive. A transient unit survives
+// stopping the panel and owns the staging directory once systemd accepts it.
+func scheduleRestart(stage, tag string) error {
+	installer := filepath.Join(stage, "install.sh")
+	if err := exec.Command("/bin/bash", "-n", installer).Run(); err != nil {
+		return common.NewError("invalid release installer: ", err)
 	}
-	tmp := dst + ".new"
-	if err := os.WriteFile(tmp, data, mode); err != nil {
-		return err
-	}
-	if err := os.Rename(tmp, dst); err != nil {
-		os.Remove(tmp)
-		return err
-	}
-	return nil
-}
-
-// scheduleRestart stops the service, migrates the database with the new
-// binary and starts it again, from a transient unit: a child of this process
-// would be killed with the rest of the service's cgroup on the stop. The pause
-// lets the answer to this request reach the panel first.
-func scheduleRestart(exe string) error {
-	script := "sleep 2; systemctl daemon-reload; systemctl stop s-ui; '" + exe + "' migrate; systemctl start s-ui"
 	args := []string{
-		"--no-block", "--collect",
-		"--unit", "s-ui-update-" + time.Now().Format("20060102150405"),
+		"--collect", "--unit", "s-ui-update-" + time.Now().Format("20060102150405"),
 		"--description", "s-ui panel update",
 	}
-	if dbFolder, ok := os.LookupEnv("SUI_DB_FOLDER"); ok {
-		args = append(args, "--setenv", "SUI_DB_FOLDER="+dbFolder)
+	if dbFolder := os.Getenv("SUI_DB_FOLDER"); dbFolder != "" {
+		abs, err := filepath.Abs(dbFolder)
+		if err != nil {
+			return err
+		}
+		args = append(args, "--setenv", "SUI_DB_FOLDER="+abs)
 	}
-	args = append(args, "/bin/sh", "-c", script)
+	args = append(args, "/bin/bash", installer, "--apply-upgrade", tag)
 	out, err := exec.Command("systemd-run", args...).CombinedOutput()
 	if err != nil {
 		return common.NewError("unable to schedule the restart: ", err, " ", strings.TrimSpace(string(out)))
 	}
-	logger.Info("update installed, restarting the panel")
+	logger.Info("update scheduled, restarting the panel")
 	return nil
 }

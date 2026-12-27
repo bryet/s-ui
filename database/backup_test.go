@@ -162,15 +162,14 @@ func TestBackupsDoNotShareATempFile(t *testing.T) {
 	}
 }
 
-// GetDb leaves no scratch files next to the binary.
+// GetDb cleans up its private working directory.
 func TestBackupCleansUpAfterItself(t *testing.T) {
 	if err := InitDB(filepath.Join(t.TempDir(), "test.db")); err != nil {
 		t.Fatal(err)
 	}
-	dir, err := filepath.Abs(filepath.Dir(os.Args[0]))
-	if err != nil {
-		t.Fatal(err)
-	}
+	dir := t.TempDir()
+	t.Setenv("TMPDIR", dir)
+	t.Setenv("TMP", dir)
 	before := backupTempFiles(t, dir)
 
 	if _, err := GetDb(""); err != nil {
@@ -195,4 +194,38 @@ func backupTempFiles(t *testing.T, dir string) []string {
 		}
 	}
 	return found
+}
+
+func TestBackupLargeTableAndStoredDefaults(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "panel #1%.db")
+	if err := InitDB(path); err != nil {
+		t.Fatal(err)
+	}
+	seedEveryTable(t)
+	for _, query := range []string{
+		"UPDATE inbounds SET enable=0",
+		"UPDATE clients SET created_at=0",
+		"ALTER TABLE stats ADD COLUMN old_extra INTEGER",
+		`WITH RECURSIVE seq(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM seq WHERE i<12000)
+		 INSERT INTO stats (date_time,resource,tag,direction,traffic) SELECT i,'client','bulk',1,42 FROM seq`,
+	} {
+		if err := db.Exec(query).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	contents, err := GetDb("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	restored := openBackup(t, contents)
+	for query, want := range map[string]int{
+		"SELECT count(*) FROM stats":                      12001,
+		"SELECT count(*) FROM inbounds WHERE enable=0":    1,
+		"SELECT count(*) FROM clients WHERE created_at=0": 1,
+	} {
+		var got int
+		if err := restored.Raw(query).Scan(&got).Error; err != nil || got != want {
+			t.Errorf("%s: got %d, want %d, error %v", query, got, want, err)
+		}
+	}
 }

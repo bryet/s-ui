@@ -9,8 +9,14 @@ import (
 	"strings"
 )
 
+// Keep the upstream version for database migrations. Fork release tags
+// (including "latest") are display/update identifiers, not schema versions.
+//
 //go:embed version
 var version string
+
+// Set by the release workflow via -ldflags -X.
+var releaseVersion string
 
 //go:embed name
 var name string
@@ -25,6 +31,13 @@ const (
 )
 
 func GetVersion() string {
+	if releaseVersion != "" {
+		return releaseVersion
+	}
+	return GetSchemaVersion()
+}
+
+func GetSchemaVersion() string {
 	return strings.TrimSpace(version)
 }
 

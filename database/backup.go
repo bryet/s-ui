@@ -6,10 +6,12 @@ import (
 	"fmt"
 	"io"
 	"mime/multipart"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -24,66 +26,90 @@ import (
 	gormlogger "gorm.io/gorm/logger"
 )
 
+// Keep the database path stable between locating the live file and opening
+// the snapshot. Exports may run concurrently, but a restore replaces the file.
+var backupMu sync.RWMutex
+
 func GetDb(exclude string) ([]byte, error) {
+	backupMu.RLock()
+	defer backupMu.RUnlock()
+	var path string
+	if err := db.Raw("SELECT file FROM pragma_database_list WHERE name = 'main'").Scan(&path).Error; err != nil {
+		return nil, err
+	}
+	return BackupFrom(path, exclude)
+}
+
+// BackupFrom opens the source read-only. In particular the CLI must not create
+// or migrate a database just because an operator requested a backup.
+func BackupFrom(path, exclude string) ([]byte, error) {
+	if path == "" {
+		return nil, fmt.Errorf("backup requires a file-backed database")
+	}
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return nil, err
+	}
+	if info, err := os.Stat(abs); err != nil {
+		return nil, err
+	} else if !info.Mode().IsRegular() || info.Size() == 0 {
+		return nil, fmt.Errorf("backup requires an existing SQLite database")
+	}
+	source := "file:" + (&url.URL{Path: filepath.ToSlash(abs)}).EscapedPath() + "?mode=ro"
 	excluded := make(map[string]bool)
 	for _, name := range strings.Split(exclude, ",") {
-		name = strings.TrimSpace(name)
-		if name != "" {
-			excluded[name] = true
-		}
+		excluded[strings.TrimSpace(name)] = true
 	}
 
-	// CreateTemp, not a hand-built timestamp: two downloads in the same period
-	// used to render the same name and delete the file from under each other.
-	dir, err := filepath.Abs(filepath.Dir(os.Args[0]))
+	dir, err := os.MkdirTemp("", config.GetName()+"-backup-*")
 	if err != nil {
 		return nil, err
 	}
-	tmp, err := os.CreateTemp(dir, config.GetName()+"-backup-*.db")
+	defer os.RemoveAll(dir)
+	dbPath := filepath.Join(dir, "backup.db")
+	dest, err := gorm.Open(sqlite.Open(dbPath), &gorm.Config{Logger: gormlogger.Discard})
 	if err != nil {
 		return nil, err
 	}
-	dbPath := tmp.Name()
-	// SQLite opens the path itself; this handle only reserves the name.
-	tmp.Close()
-	defer os.Remove(dbPath)
-
-	backupDb, err := gorm.Open(sqlite.Open(dbPath), &gorm.Config{})
+	pool, err := dest.DB()
 	if err != nil {
 		return nil, err
 	}
-	backupClosed := false
-	closeBackup := func() {
-		if backupClosed {
-			return
-		}
-		backupClosed = true
-		if sqlDB, e := backupDb.DB(); e == nil {
-			_ = sqlDB.Close()
-		}
-	}
-	defer closeBackup()
-
-	// Same list InitDB migrates, so no table can be live but unbacked-up.
-	if err = backupDb.AutoMigrate(schemaModels()...); err != nil {
+	defer pool.Close()
+	if err := dest.AutoMigrate(schemaModels()...); err != nil {
 		return nil, err
 	}
 
-	for _, t := range schema() {
-		if excluded[t.name] {
-			continue
+	// One transaction pins the same source snapshot across tables. Copy rows
+	// directly, avoiding parameter limits and ORM defaults on false/zero values.
+	err = dest.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Exec("ATTACH DATABASE ? AS original", source).Error; err != nil {
+			return fmt.Errorf("opening backup source: %w", err)
 		}
-		if err := t.copyRows(db, backupDb); err != nil {
-			return nil, common.NewErrorf("backing up %s: %v", t.name, err)
+		for _, table := range schema() {
+			if excluded[table.name] {
+				continue
+			}
+			// Use the destination schema: old databases may have extra columns
+			// or a different column order. Only local model names enter the SQL.
+			var cols []string
+			if err := tx.Raw("SELECT name FROM pragma_table_info(?, 'main') ORDER BY cid", table.name).Scan(&cols).Error; err != nil {
+				return err
+			}
+			fields := "`" + strings.Join(cols, "`,`") + "`"
+			query := fmt.Sprintf("INSERT INTO main.`%s` (%s) SELECT %s FROM original.`%s`", table.name, fields, fields, table.name)
+			if err := tx.Exec(query).Error; err != nil {
+				return fmt.Errorf("backing up %s: %w", table.name, err)
+			}
 		}
-	}
-
-	// Fold the WAL in, or the bytes read below miss whatever is still in it.
-	if err = backupDb.Exec("PRAGMA wal_checkpoint(TRUNCATE);").Error; err != nil {
+		return nil
+	})
+	if err != nil {
 		return nil, err
 	}
-	closeBackup()
-
+	if err := pool.Close(); err != nil {
+		return nil, err
+	}
 	return os.ReadFile(dbPath)
 }
 
@@ -105,6 +131,11 @@ func ImportDB(file multipart.File) ([]string, error) {
 }
 
 func importDB(file multipart.File) ([]string, error) {
+	if !backupMu.TryLock() {
+		return nil, common.NewError("a database backup or restore is already running")
+	}
+	defer backupMu.Unlock()
+
 	// Check if the file is a SQLite database
 	isValidDb, err := IsSQLiteDB(file)
 	if err != nil {
@@ -120,25 +151,27 @@ func importDB(file multipart.File) ([]string, error) {
 	}
 
 	dbPath := config.GetDBPath()
-	tempPath := fmt.Sprintf("%s.temp", dbPath)
-	if err = os.RemoveAll(tempPath); err != nil {
-		return nil, common.NewErrorf("Error removing existing temporary db file: %v", err)
-	}
-
-	// Everything up to the rename works on the upload alone, and the live pool
-	// stays open: closing it here means a failed import breaks every later
-	// query with "sql: database is closed" until someone restarts the service.
-	tempFile, err := os.Create(tempPath)
+	// Keep the upload and its SQLite sidecars isolated until validation
+	// finishes. The directory is on the same filesystem as the live file.
+	dir, err := os.MkdirTemp(filepath.Dir(dbPath), ".s-ui-import-*")
 	if err != nil {
-		return nil, common.NewErrorf("Error creating temporary db file: %v", err)
+		return nil, fmt.Errorf("creating restore directory: %w", err)
 	}
-	_, err = io.Copy(tempFile, file)
-	tempFile.Close()
+	defer os.RemoveAll(dir)
+	tempPath := filepath.Join(dir, "upload.db")
+	tempFile, err := os.OpenFile(tempPath, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0600)
 	if err != nil {
-		os.Remove(tempPath)
-		return nil, common.NewErrorf("Error saving db: %v", err)
+		return nil, fmt.Errorf("creating temporary database: %w", err)
 	}
-	defer os.Remove(tempPath)
+	if _, err = io.Copy(tempFile, file); err == nil {
+		err = tempFile.Sync()
+	}
+	if closeErr := tempFile.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		return nil, fmt.Errorf("saving uploaded database: %w", err)
+	}
 
 	// The header check above passes for any SQLite file at all, including a
 	// browser profile. Importing one of those replaces the live database and
@@ -152,19 +185,48 @@ func importDB(file multipart.File) ([]string, error) {
 		return nil, err
 	}
 
-	// Renaming out from under a -wal/-shm pair leaves those sidecars beside the
-	// imported file, and SQLite recovers the wrong database's pages into it.
-	if sqlDB, e := db.DB(); e == nil {
-		_ = db.Exec("PRAGMA wal_checkpoint(TRUNCATE);").Error
-		_ = sqlDB.Close()
+	// TRUNCATE can report a busy reader in its result row without a SQL
+	// error. Never discard WAL pages that did not reach the original file.
+	pool, err := db.DB()
+	if err != nil {
+		return nil, err
 	}
-	removeSidecars(dbPath)
+	var busy, frames, copied int
+	if err := db.Raw("PRAGMA wal_checkpoint(TRUNCATE)").Row().Scan(&busy, &frames, &copied); err != nil {
+		return nil, fmt.Errorf("checkpointing current database: %w", err)
+	}
+	if busy != 0 || frames != copied {
+		return nil, fmt.Errorf("database checkpoint incomplete, retry restore when the database is idle")
+	}
 
-	// Keep the pre-import database, timestamped, so a bad import is recoverable.
-	fallbackPath := fmt.Sprintf("%s.backup-%s", dbPath, time.Now().Format("20060102-150405"))
-	if err = os.Rename(dbPath, fallbackPath); err != nil {
+	// Reserve a unique name even for several restores in the same second.
+	pattern := filepath.Base(dbPath) + ".backup-" + time.Now().Format("20060102-150405") + "-*"
+	fallback, err := os.CreateTemp(filepath.Dir(dbPath), pattern)
+	if err != nil {
+		return nil, fmt.Errorf("reserving database fallback: %w", err)
+	}
+	fallbackPath := fallback.Name()
+	if err = fallback.Close(); err != nil {
+		os.Remove(fallbackPath)
+		return nil, err
+	}
+	if err = pool.Close(); err == nil {
+		// A concurrent writer may have committed between checkpoint and close.
+		// The last SQLite connection normally removes both files itself.
+		for _, suffix := range []string{"-wal", "-shm", "-journal"} {
+			if _, statErr := os.Stat(dbPath + suffix); !os.IsNotExist(statErr) {
+				err = fmt.Errorf("database sidecar %s still present or inaccessible, retry when idle", suffix)
+				break
+			}
+		}
+	}
+	if err == nil {
+		err = os.Rename(dbPath, fallbackPath)
+	}
+	if err != nil {
+		os.Remove(fallbackPath)
 		reopen(dbPath)
-		return nil, common.NewErrorf("Error backing up current db file: %v", err)
+		return nil, fmt.Errorf("backing up current database: %w", err)
 	}
 
 	if err = os.Rename(tempPath, dbPath); err != nil {
@@ -180,6 +242,11 @@ func importDB(file multipart.File) ([]string, error) {
 		return nil, common.NewErrorf("Error migrating db: %v", err)
 	}
 	if err = InitDB(dbPath); err != nil {
+		if db != nil {
+			if failed, openErr := db.DB(); openErr == nil {
+				_ = failed.Close()
+			}
+		}
 		restoreFallback(dbPath, fallbackPath)
 		return nil, common.NewErrorf("Error initialising imported db: %v", err)
 	}

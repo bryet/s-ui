@@ -115,7 +115,33 @@ func TestMigrateDbFrom152(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if version != config.GetVersion() {
-		t.Errorf("version = %q, want %q", version, config.GetVersion())
+	if version != config.GetSchemaVersion() {
+		t.Errorf("version = %q, want %q", version, config.GetSchemaVersion())
+	}
+}
+
+func TestMigrateDbFromForkLatest(t *testing.T) {
+	db := openLegacyDB(t)
+	if err := db.Create(&model.Setting{Key: "version", Value: "latest"}).Error; err != nil {
+		t.Fatal(err)
+	}
+	// An old migration would remove this operator-provided pin.
+	client := `{"certificate_public_key_sha256":["configured-pin"]}`
+	if err := db.Exec("INSERT INTO tls (client) VALUES (?)", client).Error; err != nil {
+		t.Fatal(err)
+	}
+	closeDB(t, db)
+	if err := MigrateDb(); err != nil {
+		t.Fatal(err)
+	}
+	db = reopenDB(t)
+	defer closeDB(t, db)
+	version, _, err := readSetting(db, "version")
+	if err != nil || version != config.GetSchemaVersion() {
+		t.Fatalf("schema version = %q, err = %v", version, err)
+	}
+	var got string
+	if err := db.Raw("SELECT client FROM tls").Scan(&got).Error; err != nil || got != client {
+		t.Fatalf("TLS settings changed to %q, err = %v", got, err)
 	}
 }

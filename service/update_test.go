@@ -5,6 +5,8 @@ import (
 	"compress/gzip"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"testing"
 )
 
@@ -55,6 +57,7 @@ func TestExtractReleaseIgnoresOtherPaths(t *testing.T) {
 	tw := tar.NewWriter(gz)
 	for name, body := range map[string]string{
 		"s-ui/sui":          "bin",
+		"s-ui/install.sh":   "installer",
 		"s-ui/s-ui.sh":      "sh",
 		"../sui":            "evil",
 		"s-ui/../../x":      "evil",
@@ -74,8 +77,8 @@ func TestExtractReleaseIgnoresOtherPaths(t *testing.T) {
 		t.Fatal(err)
 	}
 	entries, _ := os.ReadDir(out)
-	if len(entries) != 3 {
-		t.Fatalf("extracted %d files, want 3", len(entries))
+	if len(entries) != 4 {
+		t.Fatalf("extracted %d files, want 4", len(entries))
 	}
 	if b, _ := os.ReadFile(filepath.Join(out, "sui")); string(b) != "bin" {
 		t.Errorf("sui = %q", b)
@@ -94,4 +97,88 @@ func TestReleaseTagPattern(t *testing.T) {
 			t.Errorf("tag %q: got %v, want %v", tag, got, want)
 		}
 	}
+}
+
+func TestReleaseSource(t *testing.T) {
+	if latestReleaseURL != "https://api.github.com/repos/bryet/s-ui/releases/latest" ||
+		releaseDownloadURL != "https://github.com/bryet/s-ui/releases/download/" {
+		t.Fatal("update check and archive must use the L2TP fork")
+	}
+}
+
+func TestCheckBinaryRequiresExactPanelVersion(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("requires a shell")
+	}
+	bin := filepath.Join(t.TempDir(), "sui")
+	if err := os.WriteFile(bin, []byte("#!/bin/sh\necho 'S-UI Panel   1.6.11'\necho 'Sing-Box   1.14.9'\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	for _, version := range []string{"1.6.1", "1.14.9", "1.6.11"} {
+		if err := checkBinary(bin, version); (err == nil) != (version == "1.6.11") {
+			t.Errorf("version %s: %v", version, err)
+		}
+	}
+}
+
+func TestScheduleRestartUsesStagedInstaller(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("systemd update")
+	}
+	stage := t.TempDir()
+	t.Setenv("PATH", stage)
+	t.Setenv("SUI_DB_FOLDER", filepath.Join(stage, "my db"))
+	t.Setenv("ARGS_FILE", filepath.Join(stage, "args"))
+	if err := os.WriteFile(filepath.Join(stage, "systemd-run"), []byte(`#!/bin/sh
+printf '%s\n' "$@" > "$ARGS_FILE"
+exit "$RESULT"
+`), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := scheduleRestart(stage, "v2.0"); err == nil {
+		t.Fatal("scheduled a missing installer")
+	}
+	installer := filepath.Join(stage, "install.sh")
+	if err := os.WriteFile(installer, []byte("#!/bin/bash\nexit 0\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("RESULT", "1")
+	if err := scheduleRestart(stage, "v2.0"); err == nil {
+		t.Fatal("scheduler failure was ignored")
+	}
+	t.Setenv("RESULT", "0")
+	if err := scheduleRestart(stage, "v2.0"); err != nil {
+		t.Fatal(err)
+	}
+	args, err := os.ReadFile(os.Getenv("ARGS_FILE"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "--setenv\nSUI_DB_FOLDER=" + os.Getenv("SUI_DB_FOLDER") + "\n/bin/bash\n" + installer + "\n--apply-upgrade\nv2.0\n"
+	if !strings.HasSuffix(string(args), want) {
+		t.Fatalf("systemd-run args: %s", args)
+	}
+}
+
+func TestRetryAfterInstallerExitsBeforeStop(t *testing.T) {
+	var state upgradeState
+	if !state.begin() {
+		t.Fatal("first update rejected")
+	}
+	if state.begin() {
+		t.Fatal("concurrent download accepted")
+	}
+	stage := t.TempDir()
+	state.stage = stage
+	state.Unlock()
+	if state.begin() {
+		t.Fatal("second update accepted while the installer is pending")
+	}
+	if err := os.Remove(stage); err != nil {
+		t.Fatal(err)
+	}
+	if !state.begin() {
+		t.Fatal("retry rejected after the installer cleaned up")
+	}
+	state.Unlock()
 }

@@ -1,6 +1,6 @@
-# S-UI v1.6.10 · L2TP/IPsec 接入版
+# S-UI v1.6.11 · L2TP/IPsec 接入版
 
-基于 [alireza0/s-ui](https://github.com/alireza0/s-ui) v1.6.10 的本地扩展版本，保留原有 sing-box 面板、用户管理、路由和订阅功能，新增 **L2TP/IPsec 入站**。
+基于 [alireza0/s-ui](https://github.com/alireza0/s-ui) v1.6.11 的本地扩展版本，保留原有 sing-box 面板、用户管理、路由和订阅功能，新增 **L2TP/IPsec 入站**。
 
 L2TP/IPsec 与面板运行在同一个 s-ui 进程中，不依赖独立的 strongSwan、xl2tpd 或 pppd 服务。前端默认简体中文，已保存的语言选择仍然有效。
 
@@ -8,19 +8,36 @@ L2TP/IPsec 与面板运行在同一个 s-ui 进程中，不依赖独立的 stron
 
 ## 安装或升级到最新版本
 
-### Linux/macOS
+### Linux 和 systemd
+
+在仓库根目录用 root 运行 `bash install.sh`，也可下载本分支的安装脚本后运行。脚本使用 `bryet/s-ui` 的发布包。
 
 ```sh
-bash <(curl -Ls https://raw.githubusercontent.com/bryet/s-ui/main/install.sh)
+(
+  installer=$(mktemp) || exit 1
+  trap 'rm -f -- "$installer"' EXIT
+  curl -fsSL https://raw.githubusercontent.com/bryet/s-ui/main/install.sh -o "$installer" &&
+    bash "$installer"
+)
 ```
+
+- 新安装默认使用用户名 `admin`，随机生成管理员密码和面板端口，订阅端口为 `2094`。请保存终端输出。使用 `/usr/local/s-ui/sui uri` 查看访问地址。
+- 在已有安装上运行 `s-ui update` 或 `bash install.sh` 可更新到最新发布版。指定版本时传入完整标签，例如 `bash install.sh v1.6.12`。如自定义了数据库目录，命令行升级时请设置与服务一致的 `SUI_DB_FOLDER`。
+- 面板在线升级适用于使用 `/usr/local/s-ui/sui` 的标准 systemd 安装。新发布包须包含同版本的 `s-ui/install.sh`。不含此文件的旧包可用新版命令行安装脚本处理。两种方式都需要发布包对应的 `SHA256SUMS`。
+- 发布时建议使用递增的数字版本标签，如 `v1.6.12`。面板只自动比较数字版本，使用 `latest` 标签时可通过命令行更新。发布标签控制面板显示和更新检查，源码中的 `config/version` 控制数据库迁移。
+
+升级会保留已安装的 systemd 单元文件。新版单元模板在 `/usr/local/s-ui/s-ui.service`，可与本机设置对照。脚本只管理 `s-ui` 服务，使用旧版独立 `sing-box.service` 的部署需要先核对监听端口和迁移安排。
+
+### 升级失败和恢复
+
+校验压缩包、检查程序版本后才会停服。升级时脚本把旧程序、管理脚本、服务文件和停止写入后的 SQLite 文件保存在 `/usr/local/s-ui/backup/upgrade-*`，请限制备份的访问权限并另存一份到其他设备。未完成的 `.partial-*` 目录不能用作恢复依据。证书、服务覆盖配置和外部资源需要单独备份。
+
+如果备份失败，脚本尝试重新启动原先在运行的服务。数据库迁移开始后不会自动回写旧数据库。启动或健康检查失败时，先检查 `systemctl status s-ui`、`journalctl -u s-ui` 和面板升级任务日志 `journalctl -u 's-ui-update-*'`。确需恢复时，先停服，保留故障现场及升级后的新增数据，再核对同一批备份中的程序、数据库和 WAL 等伴随文件，避免混用不同时间的文件。确认恢复后的服务配置与数据库路径一致，再启动并运行 `/usr/local/s-ui/sui healthcheck`。
 
 ## 文档导航
 
-- [L2TP/IPsec 使用说明](doc/l2tp/usage.md)
-- [接入及后续原版升级计划](doc/l2tp/integration-plan.md)
-- [升级检查清单](doc/l2tp/upgrade-checklist.md)
-- [实施与验收记录](doc/l2tp/implementation-status.md)
-- [协议来源及本地修改](core/protocol/l2tp/UPSTREAM.md)
+- [L2TP/IPsec 配置](#l2tpipsec-配置)
+- [测试与验收](#测试与验收)
 - [开发规范](CONTRIBUTING.md) · [安全说明](SECURITY.md) · [许可证](LICENSE)
 
 原版面板/API 文档可参考 [上游 Wiki](https://github.com/alireza0/s-ui/wiki)，但其中不包含本版本新增的 L2TP/IPsec 功能，具体行为以本地源码和文档为准。
@@ -52,9 +69,9 @@ Naive/Cronet、Tailscale、Cloudflared、OpenConnect、OpenVPN 等可选能力�
 
 ### 源码构建
 
-当前 `go.mod` 使用 Go **1.27.4**、sing-box **1.14.7**，完整版本以 `go.mod` / `go.sum` 为准。需要：
+当前 `go.mod` 使用 Go **1.27.5**、sing-box **1.14.9**，完整版本以 `go.mod` / `go.sum` 为准。需要：
 
-- Go 1.27.4 或满足项目要求的更新版本。
+- Go 1.27.5 或满足项目要求的更新版本。
 - Node.js 26 与 npm，使用 `frontend/package-lock.json` 锁定依赖。
 - C 编译器及目标平台 libc 开发文件：**SQLite 需要 CGO**。
 - 跨架构构建时，需要对应的 CGO 交叉编译器和目标系统库。
@@ -74,7 +91,7 @@ npm run build --prefix frontend
 
 `build` 包含 `vue-tsc --noEmit` 和 Vite 打包。产物位于 `frontend/dist/`。
 
-如果项目使用前端 Git 子模块，必须同时保留本版本的前端修改；直接更新到上游前端会丢失 L2TP 表单和相关交互。
+前端源码随本仓库一起维护。直接覆盖成上游前端会丢失 L2TP 表单和相关交互。
 
 ### 2. 嵌入前端产物
 
@@ -148,7 +165,7 @@ go version -m bin/sui-linux-amd64-l2tp
 
 ## 运行与部署
 
-### 默认面板设置
+### 直接启动二进制时的默认设置
 
 | 项目 | 默认值 |
 | --- | --- |
@@ -176,8 +193,10 @@ go version -m bin/sui-linux-amd64-l2tp
 ./sui-linux-amd64-l2tp uri
 ./sui-linux-amd64-l2tp setting -show
 ./sui-linux-amd64-l2tp healthcheck
-./sui-linux-amd64-l2tp backup -output backup.json
+./sui-linux-amd64-l2tp backup -output backup.db
 ```
+
+命令行备份导出 SQLite 文件，可用 `-output -` 写入标准输出。备份失败时命令以非零状态退出，错误写入标准错误流。保留原备份直到新文件写入成功，请勿将输出指向运行中的数据库或其伴随文件。
 
 备份文件可能包含账号、PSK 和其他秘密，应按敏感凭据保管。命令行 `healthcheck` 检查面板监听；L2TP worker 健康由核心检查与面板看门狗处理，两者并不等同。
 
@@ -248,19 +267,13 @@ IKEv1 / PSK
 
 ## Docker
 
-必须使用**从本版本源码构建的镜像**，不能认为上游 `alireza7/s-ui` 镜像已经包含本地扩展。
+切换到需要部署的本分支版本，使用仓库的 Compose 配置从本地源码构建 `sui-l2tp:local`。
 
 ```sh
-docker build -t sui-l2tp:local .
+docker compose up -d --build
 ```
 
-随后将 `docker-compose.yml` 中的 `image` 改为 `sui-l2tp:local`，再执行：
-
-```sh
-docker compose up -d
-```
-
-当前 bridge 示例映射面板2095、订阅2096、UDP/500和UDP/4500。自定义 IKE 端口需相应调整映射；不要映射公网 UDP/1701。数据库和证书使用持久化卷。
+示例默认映射面板 2095 和订阅 2096。使用 L2TP 时取消 `docker-compose.yml` 中 UDP/500 和 UDP/4500 两行的注释。自定义 IKE 端口需相应调整映射，不要映射公网 UDP/1701。数据库和证书使用持久化卷。
 
 Dockerfile 使用独立的 Alpine/musl 构建环境和对应可选库。不要把当前 glibc amd64 二进制直接复制到 Alpine 镜像中。Docker构建与运行尚未作为本次实机验收完成。
 
@@ -278,6 +291,7 @@ GOWORK=off go test -mod=readonly -race -tags "$TAGS" \
   -ldflags '-checklinkname=0' \
   -skip '^TestSessionStackICMPRealPingPort$' ./core/protocol/l2tp/...
 
+python3 tests/test_install.py
 npm test --prefix frontend
 npm run lint --prefix frontend
 npm run build --prefix frontend
@@ -285,14 +299,7 @@ npm run build --prefix frontend
 
 真实 ICMP 测试有权限/网络依赖，跳过时应明确记录，不能说“所有测试通过”。部分协议回归使用本地 UDP socket，但不启动实际生产 VPN 服务，也不修改主机路由。
 
-当前验证状态：
-
-- 接入阶段完整标签下 Go 测试、`go vet` 和 L2TP协议目录 `-race` 已通过。
-- 最新前端及共享密码修改已完成类型检查、前端打包和Linux amd64精简构建。
-- 最新修改新增的测试尚未重新执行；较早版本的前端测试结果不等同于最新版本结果。
-- 尚未完成目标爱快双账号/多账号实机、旧SA删除、持续续期、实际权限及容器部署验收。
-
-详细边界见[接入计划](doc/l2tp/integration-plan.md)及[实施记录](doc/l2tp/implementation-status.md)，如记录时间不同，以最新源码和实际验证输出为准。
+`tests/test_install.py` 使用临时目录和模拟服务验证安装升级流程。目标爱快多账号实机、旧 SA 删除、持续续期、实际权限、systemd 和容器部署仍需在对应环境中验收。
 
 ## 代码位置与升级维护
 
@@ -305,9 +312,9 @@ npm run build --prefix frontend
 | `frontend/src/components/protocols/L2tp.vue` | L2TP专用表单和PSK刷新图标 |
 | `frontend/src/plugins/l2tpConnection.ts` | 原生连接信息生成，不生成伪代理订阅 |
 | `frontend/src/types/clients.ts` | 默认共享密码、全部/单协议重置及旧凭据补齐 |
-| `doc/l2tp/` | 接入计划、使用、升级与验收文档 |
+| `service/update.go`、`service/upgrade.go`、`install.sh` | 版本检查、发布包校验、备份和升级 |
 
-每次原版升级应按[重接入计划](doc/l2tp/integration-plan.md)逐项合并，而不是覆盖整个 core 或直接降级依赖。保留协议来源清单、前端修改和用户数据备份；升级前重新检查 adapter/Scope、sing-tun/gVisor、用户热更新与订阅过滤接口。
+每次原版升级应逐项合并本地改动。保留协议来源清单、前端修改和用户数据备份；升级前重新检查 adapter/Scope、sing-tun/gVisor、用户热更新与订阅过滤接口。
 
 ## 安全与许可证
 

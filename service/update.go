@@ -14,7 +14,11 @@ import (
 )
 
 const (
-	latestReleaseURL = "https://api.github.com/repos/alireza0/s-ui/releases/latest"
+	// The upstream binaries do not contain this fork's L2TP integration.
+	releaseRepo        = "bryet/s-ui"
+	latestReleaseURL   = "https://api.github.com/repos/" + releaseRepo + "/releases/latest"
+	releaseURL         = "https://github.com/" + releaseRepo + "/releases/"
+	releaseDownloadURL = releaseURL + "download/"
 	// GitHub allows 60 unauthenticated calls an hour per IP, shared with
 	// whatever else runs on the host; a release check needs nowhere near that.
 	updateCheckTTL = 6 * time.Hour
@@ -70,7 +74,7 @@ func (s *UpdateService) CheckUpdate() UpdateInfo {
 		info.Latest = strings.TrimPrefix(tag, "v")
 		info.URL = url
 		info.tag = tag
-		info.HasUpdate = isNewerVersion(info.Latest, current)
+		info.HasUpdate = releaseTagPattern.MatchString(tag) && isNewerVersion(info.Latest, current)
 	}
 	updateCache.info = info
 	updateCache.checkedAt = time.Now()
@@ -107,7 +111,7 @@ func fetchLatestRelease() (string, string, error) {
 	// The panel renders this URL as a link the operator is invited to
 	// click while logged in, and Vue's href binding does not filter
 	// schemes, so only the expected GitHub URL is handed on.
-	if !strings.HasPrefix(release.HtmlURL, "https://github.com/") {
+	if release.HtmlURL != releaseURL+"tag/"+release.TagName {
 		return "", "", common.NewError("release check: unexpected URL in the answer")
 	}
 	return release.TagName, release.HtmlURL, nil

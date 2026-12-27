@@ -3,34 +3,83 @@ package cmd
 import (
 	"fmt"
 	"os"
+	"path/filepath"
 
 	"github.com/alireza0/s-ui/config"
 	"github.com/alireza0/s-ui/database"
 )
 
-func backupDb(output string, exclude string) {
+func backupDb(output string, exclude string) error {
 	if output == "" {
-		fmt.Println("backup failed: -output is required (use - for stdout)")
-		return
+		return fmt.Errorf("-output is required (use - for stdout)")
 	}
-	if err := database.InitDB(config.GetDBPath()); err != nil {
-		fmt.Println("backup failed:", err)
-		return
+	source := config.GetDBPath()
+	if output != "-" {
+		if err := checkBackupOutput(source, output); err != nil {
+			return err
+		}
 	}
-	data, err := database.GetDb(exclude)
+	data, err := database.BackupFrom(source, exclude)
 	if err != nil {
-		fmt.Println("backup failed:", err)
-		return
+		return err
 	}
 	if output == "-" {
-		if _, err := os.Stdout.Write(data); err != nil {
-			fmt.Fprintln(os.Stderr, "backup failed:", err)
-		}
-		return
+		_, err = os.Stdout.Write(data)
+		return err
 	}
-	if err := os.WriteFile(output, data, 0600); err != nil {
-		fmt.Println("backup failed:", err)
-		return
+	if err := writeBackup(output, data); err != nil {
+		return err
 	}
 	fmt.Println("backup saved to", output)
+	return nil
+}
+
+func checkBackupOutput(source, output string) error {
+	src, err := os.Stat(source)
+	if err != nil {
+		return err
+	}
+	dst, err := os.Lstat(output)
+	if err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	if dst != nil && (!dst.Mode().IsRegular() || os.SameFile(src, dst)) {
+		return fmt.Errorf("output must be a regular file separate from the live database")
+	}
+	srcDir, err := os.Stat(filepath.Dir(source))
+	if err != nil {
+		return err
+	}
+	dstDir, err := os.Stat(filepath.Dir(output))
+	if err != nil {
+		return err
+	}
+	if os.SameFile(srcDir, dstDir) {
+		for _, suffix := range []string{"-wal", "-shm", "-journal"} {
+			if filepath.Base(output) == filepath.Base(source)+suffix {
+				return fmt.Errorf("output conflicts with a live SQLite file")
+			}
+		}
+	}
+	return nil
+}
+
+// Publish only after every write, including the final flush, succeeded.
+// A failed refresh must leave the previous backup intact.
+func writeBackup(output string, data []byte) error {
+	f, err := os.CreateTemp(filepath.Dir(output), ".s-ui-backup-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(f.Name())
+	if _, err = f.Write(data); err == nil {
+		err = f.Sync()
+	}
+	if closeErr := f.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		return err
+	}
+	return os.Rename(f.Name(), output)
 }

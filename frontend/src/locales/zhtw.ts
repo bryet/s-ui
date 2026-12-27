@@ -52,7 +52,7 @@ export default {
     systemdHint: "新版本將從 GitHub 下載，經發布的校驗和驗證後安裝，隨後面板以新版本重新啟動。",
     restarting: "正在安裝並重新啟動面板，恢復後本頁面將自動重新整理。",
     timeout: "面板未能恢復。請在伺服器上檢查：systemctl status s-ui",
-    dockerHint: "此面板執行於 Docker 中，無法替換自身映像。請在主機上拉取新映像並重建容器：",
+    dockerHint: "請在主機上切換到 bryet/s-ui 的目標發行版本，在原始碼目錄中重新建置映像。",
     manualHint: "此安裝方式無法在面板中更新。請在伺服器上執行：",
   },
   theme: {

@@ -99,55 +99,38 @@ before_show_menu(){
     show_menu
 }
 
+# Download completely before running, so a failed or empty response cannot
+# report a successful installation. Keep stdin free for configuration prompts.
+run_installer()(
+    local installer
+    installer=$(mktemp) || exit 1
+    trap 'rm -f -- "$installer"' EXIT
+    curl -fsSL --max-time 60 https://raw.githubusercontent.com/bryet/s-ui/main/install.sh -o "$installer" &&
+        [[ -s "$installer" ]] && bash -n "$installer" && bash "$installer" "$@"
+)
+
 install(){
     echo -e "${Info} 正在执行安装脚本...${Plain}"
-    bash <(curl -Ls https://raw.githubusercontent.com/bryet/s-ui/main/install.sh)
-    check_status "$1"
-    if [[ $? == 0 ]]; then
-        echo -e "${Success} 安装成功！${Plain}"
-        if [[ $# == 0 ]]; then
-            start
-        else
-            start 0
-        fi
-    else
-        echo -e "${Error} 安装失败！${Plain}"
-    fi
+    run_installer || { echo -e "${Error} 安装失败！${Plain}" >&2; return 1; }
 }
 
 update(){
-    confirm "此功能将强制重新安装最新版本，且数据不会丢失。您确定要继续吗?" "n"
-    if [[ $? != 0 ]]; then
-        echo -e "${Error} 取消${Plain}"
-        if [[ $# == 0 ]]; then
-            before_show_menu
-        fi
+    if ! confirm "更新将短暂停止服务并备份现有数据库，是否继续?" "n"; then
+        if [[ $# == 0 ]]; then before_show_menu; fi
         return 0
     fi
     echo -e "${Info} 正在执行更新脚本...${Plain}"
-    bash <(curl -Ls https://raw.githubusercontent.com/bryet/s-ui/main/install.sh)
-    if [[ $? == 0 ]]; then
-        echo -e "${Success} 更新已完成，面板已自动重启${Plain}"
-        exit 0
-    else
-        echo -e "${Error} 更新失败！${Plain}"
-    fi
+    run_installer || { echo -e "${Error} 更新失败！${Plain}" >&2; return 1; }
 }
 
 custom_version(){
-    echo -e "${Tip} 请输入面板版本（如0.0.1）:${Plain}"
-    read panel_version
-
-    if [ -z "$panel_version" ]; then
-        echo -e "${Error} 面板版本不能为空。退出.${Plain}"
-        exit 1
+    local panel_version
+    read -rp "请输入发布标签（如 v1.6.11）: " panel_version || return 1
+    if [[ ! "$panel_version" =~ ^[[:alnum:]][[:alnum:]_.+-]*$ ]]; then
+        echo -e "${Error} 版本标签无效。${Plain}" >&2
+        return 1
     fi
-
-    download_link="https://raw.githubusercontent.com/bryet/s-ui/main/install.sh"
-    install_command="bash <(curl -Ls $download_link) $panel_version"
-
-    echo -e "${Info} 下载并安装面板版本 ${Green}${panel_version}${Plain}..."
-    eval $install_command
+    run_installer "$panel_version"
 }
 
 uninstall(){
@@ -368,19 +351,6 @@ show_log(){
     journalctl -u $1.service -e --no-pager -f
     if [[ $# == 1 ]]; then
         before_show_menu
-    fi
-}
-
-update_shell(){
-    echo -e "${Info} 正在更新管理脚本...${Plain}"
-    wget -O /usr/bin/s-ui --no-check-certificate https://raw.githubusercontent.com/bryet/s-ui/main/s-ui.sh
-    if [[ $? != 0 ]]; then
-        echo ""
-        echo -e "${Error} 无法下载脚本，请检查机器是否能连接GitHub${Plain}"
-        before_show_menu
-    else
-        chmod +x /usr/bin/s-ui
-        echo -e "${Success} 脚本更新成功，请重新运行该脚本${Plain}" && exit 0
     fi
 }
 

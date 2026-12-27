@@ -39,9 +39,15 @@ jobs:
           RELEASE_VERSION: ${{ inputs.version }}
         run: |
           set -euo pipefail
-          test -n "$RELEASE_VERSION"
+          [[ "$RELEASE_VERSION" =~ ^[a-zA-Z0-9][a-zA-Z0-9_.+-]*$ ]]
           git check-ref-format "refs/tags/$RELEASE_VERSION"
           printf 'version=%s\n' "$RELEASE_VERSION" >> "$GITHUB_OUTPUT"
+
+      - name: Test installation and upgrade
+        run: |
+          bash -n install.sh
+          bash -n s-ui.sh
+          python3 tests/test_install.py
 
       - name: Set up Node.js
         uses: actions/setup-node@v4
@@ -201,8 +207,8 @@ jobs:
         run: |
           set -euo pipefail
           test -s web/html/index.html
-          # The frontend adds v when displaying the panel version.
-          printf '%s\n' "${RELEASE_VERSION#v}" > config/version
+          # Keep config/version at the database schema baseline.
+          PANEL_VERSION="${RELEASE_VERSION#v}"
           . ./build-tags.sh
           if [ "$BUILD_NAIVE" = true ]; then
             PROFILE=release
@@ -212,7 +218,7 @@ jobs:
           TAGS=$(tags_for "$PROFILE")
           LDFLAGS=$(ldflags_for "$PROFILE")
           go build -mod=readonly -trimpath -tags "$TAGS" \
-            -ldflags "$LDFLAGS -linkmode external -extldflags '-static'" \
+            -ldflags "$LDFLAGS -X github.com/alireza0/s-ui/config.releaseVersion=$PANEL_VERSION -linkmode external -extldflags '-static'" \
             -o sui main.go
           file sui
           readelf -l sui > "$RUNNER_TEMP/sui-program-headers.txt"
@@ -230,6 +236,7 @@ jobs:
           install -m 755 sui s-ui/sui
           install -m 644 s-ui.service s-ui/s-ui.service
           install -m 755 s-ui.sh s-ui/s-ui.sh
+          install -m 755 install.sh s-ui/install.sh
           tar -czf "s-ui-linux-$TARGET_ARCH.tar.gz" s-ui
 
       - name: Upload backend artifact
